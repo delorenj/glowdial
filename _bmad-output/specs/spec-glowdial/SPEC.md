@@ -6,7 +6,7 @@ companions:
 sources: []
 ---
 
-> **Canonical contract candidate.** This SPEC and its companions form the complete contract; live YouTube and hardware protection remain gated on feasibility. Sanitized from an existing private planning contract, pending independent comparison and review.
+> **Independently reviewed product planning contract.** This SPEC and its companions form the complete contract, sanitized from earlier private planning. That review is not feasibility approval: live YouTube and hardware protection remain gated.
 
 # Glowdial family access
 

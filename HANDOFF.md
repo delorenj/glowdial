@@ -2,9 +2,9 @@
 
 ## Status and ownership
 
-Glowdial is an unbuilt single-household concept, not a released safety product. The three companion files in `_bmad-output/specs/spec-glowdial/` are a single canonical contract candidate. They are sanitized from earlier private planning; independent semantic and public-safety review is required before publication. Do not invent a PRD, architecture approval, implementation, permissions or passed feasibility gates.
+Glowdial is an unbuilt single-household concept, not a released safety product. The three files in `_bmad-output/specs/spec-glowdial/` form the canonical product planning contract. Their sanitized content was independently compared with earlier private planning; that review did not approve feasibility, implementation or deployment. The [adoption and experiment-review plan](_bmad-output/specs/spec-glowdial/adoption.md) carries the full reconciliation and proposed evidence. Do not invent a PRD, architecture approval, implementation, permissions or passed feasibility gates.
 
-Project source and control belong with the Glowdial owner only once that owner has accepted them. The mobile release integration owner has accepted eventual Android release integration and shared TV-device gaps; this is not acceptance of application or control source, and TV support remains unproven. Mobile versions, if later authorized, use that owner's supported release process.
+The Glowdial product owner has accepted accountability for the TV shell/application, policy/control service, authenticated parent UI, durable decisions and policy-evidence coordination, superseding earlier interim source placement. The mobile release integration owner has accepted eventual Android release integration and shared TV-device gaps; this is not acceptance of application or control source, and TV support remains unproven. Mobile versions, if later authorized, use that owner's supported release process.
 
 ## Scope and invariants
 
@@ -14,8 +14,8 @@ Connected manual OFF stops managed video and audio and shows a clock without cut
 
 ## Gate order and work boundaries
 
-1. Independently compare the sanitized contract to the private originals; review every prospective public file and every reachable Git commit for secrets, private paths and household identifiers. Do not publish or push before that review.
-2. Confirm one project board and live PM acceptance of source/control ownership. Parent coordination remains separate. Keep implementation work queued until the plan and owner are accepted; use the supported lifecycle rather than manually claiming work.
+1. The sanitized three-document baseline has been independently compared with earlier private planning. Independently review the reconciled adoption and proposed experiment plan before prototype mutation. Review each prospective public change and its reachable Git history for secrets, private paths and household identifiers before publication.
+2. Project source/control ownership and eventual release-integration ownership have been accepted as described above. Keep implementation within independently reviewed boundaries and use the supported lifecycle rather than manually claiming work; ownership acceptance does not clear feasibility.
 3. Compare the documented native YouTube Kids approved-only baseline with the bespoke request; no invented management API. Resolve child-directed policy, search/player rules, data retention and any required permissions. Use only official documented surfaces. No DRM, advertising, stream extraction or feature bypass.
 4. Independently prove permitted pre-play control for every route, with failure recorded as a stop condition; no post-start pause as substitute. Fixture-only state/clock/phone work may validate the control contract but is not evidence of YouTube protection.
 5. Separately authorize a non-destructive device-specific spike; actual target, Home/Settings and remote-key behavior, owner recovery, device-owner enrollment and disruption remain unproven. No physical TV, ADB, install, reset, root, lockdown, network change or deployment is authorized now.
