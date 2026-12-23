@@ -1,0 +1,23 @@
+# Private local operations and generated infrastructure are not product sources.
+/.project.json
+/.copier-answers.yml
+/.env
+/.env.*
+/.launch.yaml
+/.agents/
+/.github/
+/.mise/
+/mise.toml
+/_bmad/
+/agents/
+/CLAUDE.md
+/GEMINI.md
+
+# Runtime and local tooling state.
+*.log
+*.pid
+*.sock
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
