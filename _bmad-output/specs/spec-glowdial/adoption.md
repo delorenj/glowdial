@@ -20,7 +20,7 @@ The Mobile Deploy Hub owner has accepted eventual Android release integration an
 ## Reconciliation to carry into review
 
 1. **Navigation coverage:** casting and remote shortcuts are explicit requirements, alongside initial launch, autoplay/next, related/recommendations, links and external or deep links, playlists, Shorts, live, revocation and OFF. For every route record **enforced**, **demonstrably unavailable**, **failed** or **untested** within the claimed boundary. Untested is not a pass; a pause after playback begins is not pre-play control.
-2. **Notification detail — unresolved:** the parent asks for channel/video identity in notifications; the control contract specifies a generic private push with details in the authenticated UI. The recommendation is a generic private wakeup and complete identity on the authenticated request page, but this is not an accepted disposition. Preserve both requirements for a product/privacy decision; do not silently approve the recommendation.
+2. **Notification detail — decided 2026-12-29:** the parent accepted the recommendation. A push says only that there is a new request; the channel and video identity appear on the authenticated request page. This matches the [control contract](control-contract.md). It settles the content of the push, not its delivery: the notification gate in [feasibility](feasibility.md) is still open.
 3. **Timing and offline behavior:** the proposed 30-second authenticated ON freshness lease is neither measured nor parent-agreed. It is a communications-safety bound, not a viewing timer. Measure connected intent commit and TV/video/audio-stop acknowledgement separately. Disconnected OFF cannot be instantaneous.
 4. **Evidence:** requirements and historical previews are not prototype results, YouTube protection or device-wide containment. No runtime prototype or experiment was executed for the adoption. A completed planning handoff is not a running implementation.
 
@@ -47,7 +47,7 @@ Independently review the exact experiments, evidence and stop rules before mutat
 - Compare the native YouTube Kids approved-content baseline against child request/ding and global clock switch; do not invent an approval-management API.
 - Establish permitted official player control **before any** unverified playback, including cast, shortcuts and outbound paths. A route requiring prohibited player, advertising, UI, DRM or service-access interference fails; no bypass is an alternative.
 - Verify existing private ntfy ACLs, encrypted transport, topic exposure, expiry and actual delivery to the parent Android phone. Do not put credentials in action URLs or use unauthenticated approval links.
-- Prove authenticated, replay-safe parent actions; resolve notification detail; measure connected OFF latency and agree fail-closed offline behavior.
+- Prove authenticated, replay-safe parent actions; measure connected OFF latency and agree fail-closed offline behavior.
 
 If a compliant player route cannot be established, stop dependent real-player work rather than quietly substitute unrestricted YouTube. A permitted fixture result does not clear the player or policy gates.
 
