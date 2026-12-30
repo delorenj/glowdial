@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import sqlite3
 import threading
@@ -45,16 +46,20 @@ class IdentityAdapter:
         self.results = {}
 
     def verify(self, video):
-        result = self.results.get(video)
-        expected = self.catalog.get(video)
-        if not expected or not result:
-            return None
-        channel, verified, observed = result
-        if not verified or self.clock() - observed < 0 or self.clock() - observed > self.max_age or channel != expected:
-            return None
         try:
+            result = self.results.get(video)
+            expected = self.catalog.get(video)
+            if not expected or not result:
+                return None
+            channel, verified, observed = result
+            now = self.clock()
+            if any(type(n) not in (int, float) or not math.isfinite(n) for n in (now, observed, self.max_age)):
+                return None
+            age = now - observed
+            if verified is not True or self.max_age < 0 or not math.isfinite(age) or age < 0 or age > self.max_age or channel != expected:
+                return None
             return _channel(channel)
-        except ValueError:
+        except (TypeError, ValueError, OverflowError):
             return None
 
 
@@ -211,7 +216,7 @@ class Authority:
                 return None
             token = secrets.token_hex(16)
             with self.permit_lock:
-                self.permits[token] = (channel, revision)
+                self.permits[token] = (channel, revision, lease_epoch, deadline)
             db.commit()
             return token
         finally:
@@ -221,6 +226,17 @@ class Authority:
         with self.permit_lock:
             self.permits.pop(token, None)
 
+    def renew_permit(self, token, epoch, deadline):
+        with self.permit_lock:
+            permit = self.permits.get(token)
+            now = self.clock()
+            if (not permit or permit[2] != self.epoch or epoch != self.epoch
+                    or not math.isfinite(now) or now >= permit[3] or now >= deadline):
+                self.permits.pop(token, None)
+                return False
+            self.permits[token] = (permit[0], permit[1], epoch, deadline)
+            return True
+
     def confirm(self, token, nonce):
         # BEGIN IMMEDIATE serializes confirmation with parent writes.
         db = self.connect()
@@ -229,7 +245,11 @@ class Authority:
             state = self._state(db)
             with self.permit_lock:
                 permit = self.permits.get(token)
-            ok = bool(permit and state['access'] and state['decisions'].get(permit[0]) == 'allow' and state['revision'] == permit[1])
+                now = self.clock()
+                if permit and (permit[2] != self.epoch or not math.isfinite(now) or now >= permit[3]):
+                    self.permits.pop(token, None)
+                    permit = None
+                ok = bool(permit and state['access'] and state['decisions'].get(permit[0]) == 'allow' and state['revision'] == permit[1])
             db.commit()
             return {'nonce': nonce, 'ok': ok}
         finally:
@@ -332,6 +352,8 @@ class Shell:
             deadline = pending[1] + duration * (1 - self.margin)
             if not body['access'] or not self.state['access'] or self.clock() + self.stop_latency >= deadline:
                 return False
+            if self.permit and self.permit.live and not self.authority.renew_permit(self.permit.token, body['epoch'], deadline):
+                self.stop('permit expired')
             self.deadline = deadline
             self.lease_epoch = body['epoch']
             return True

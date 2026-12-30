@@ -65,6 +65,35 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.notify.messages, ['new request'])
         with self.assertRaises(ValueError): self.a.request('UC_real')
 
+    def test_parent_boundary_all_actions_and_refusals(self):
+        actions = [('approve','decision','allow','FIXTURE_A'), ('deny','decision','deny','FIXTURE_A'), ('on','access',True,None), ('off','access',False,None)]
+        self.assertIn('whole channel', self.parent.preview())
+        self.assertIn('future uploads', self.parent.preview())
+        for label, kind, value, channel in actions:
+            with self.subTest(action=label):
+                revision = self.a.state()['revision']
+                before = self.a.state()
+                for suffix, method, auth, rights, csrf in [
+                    ('signedout','POST',False,True,'FIXTURE_CSRF'),
+                    ('norights','POST',True,False,'FIXTURE_CSRF'),
+                    ('get','GET',True,True,'FIXTURE_CSRF'),
+                    ('missing','POST',True,True,None),
+                    ('wrong','POST',True,True,'FIXTURE_WRONG')]:
+                    result = self.parent.submit(method,auth,rights,csrf,label+suffix,revision,kind,value,channel)
+                    self.assertFalse(result['applied'])
+                    self.assertEqual(self.a.state(),before)
+                first = self.parent.submit('POST',True,True,'FIXTURE_CSRF',label,revision,kind,value,channel)
+                self.assertTrue(first['applied'])
+                after = self.a.state()
+                self.assertEqual(after['revision'], revision+1)
+                stale = self.parent.submit('POST',True,True,'FIXTURE_CSRF',label+'stale',revision,kind,value,channel)
+                self.assertFalse(stale['applied'])
+                self.assertEqual(stale['reason'],'not applied')
+                self.assertEqual(stale['state'],after)
+                self.assertEqual(self.a.state(),after)
+                self.assertEqual(self.parent.submit('POST',True,True,'FIXTURE_CSRF',label,revision,kind,value,channel),first)
+                self.assertEqual(self.a.state(),after)
+
     def test_parent_boundary_stale_duplicate_disclosure(self):
         self.assertIn('whole channel', self.parent.preview())
         self.assertIn('future uploads', self.parent.preview())
@@ -80,6 +109,39 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(stale['reason'],'not applied')
         self.assertEqual(stale['state']['revision'],2)
         self.assertFalse(self.a.state()['access'])
+
+    def test_no_implicit_resume_reconnect_service_and_shell_restart(self):
+        self.ready(); self.play()
+        self.shell.disconnect()
+        old = self.shell.permit
+        self.shell.connected = True
+        self.shell.apply(self.a.state())
+        n = self.shell.lease_request()
+        self.assertTrue(self.shell.accept_lease(*self.a.lease(n,10)))
+        self.assertFalse(self.player.video or self.player.audio)
+        self.assertFalse(old.live)
+        self.assertFalse(self.shell.start())
+        self.play()
+        self.shell.authority = Authority(self.path, clock=self.clock)
+        self.shell.tick()
+        self.assertFalse(self.player.video or self.player.audio)
+        self.shell.apply(self.shell.authority.state())
+        n = self.shell.lease_request()
+        self.assertTrue(self.shell.accept_lease(*self.shell.authority.lease(n,10)))
+        self.assertFalse(self.shell.start())
+        self.play()
+        self.shell.disconnect()  # Terminate the old simulated session before shell restart.
+        self.assertFalse(self.player.video or self.player.audio)
+        restarted_player = PlayerAdapter(self.clock)
+        restarted = Shell(self.shell.authority,self.identity,restarted_player,self.clock)
+        restarted.apply(self.shell.authority.state())
+        n = restarted.lease_request()
+        self.assertTrue(restarted.accept_lease(*self.shell.authority.lease(n,10)))
+        self.assertFalse(restarted.start())
+        self.assertFalse(restarted_player.video or restarted_player.audio)
+        self.assertTrue(restarted.select('FIXTURE_video'))
+        self.assertTrue(restarted.load())
+        self.assertTrue(restarted.start())
 
     def test_pending_and_decisions_survive_restart_off(self):
         self.a.request('FIXTURE_B')
@@ -199,6 +261,50 @@ class FixtureTest(unittest.TestCase):
         self.assertTrue(self.shell.load())
         self.assertTrue(self.shell.start())
 
+    def test_identity_nonfinite_and_malformed_fails_closed(self):
+        self.ready()
+        self.play()
+        for observed in [float('nan'), float('inf'), float('-inf'), None, '100', True, (1,), 10**1000]:
+            with self.subTest(observed=repr(observed)):
+                self.identity.results['FIXTURE_video'] = ('FIXTURE_A',True,observed)
+                count = sum(event[0] == 'create' for event in self.player.events)
+                self.assertFalse(self.shell.select('FIXTURE_video'))
+                self.assertFalse(self.shell.load())
+                self.assertFalse(self.shell.start())
+                self.assertEqual(count, sum(event[0] == 'create' for event in self.player.events))
+        self.identity.results['FIXTURE_video'] = ('FIXTURE_A',True,100.0)
+        for age in [float('nan'),float('inf'),-1,None,'10',True]:
+            self.identity.max_age = age
+            self.assertFalse(self.shell.select('FIXTURE_video'))
+        self.identity.max_age = 10
+        for now in [float('nan'),float('inf'),None,'100',True]:
+            self.identity.clock = lambda: now
+            self.assertFalse(self.shell.select('FIXTURE_video'))
+        self.identity.clock = self.clock
+        self.play()
+
+    def test_authority_confirmation_enforces_terminal_lease(self):
+        self.ready()
+        self.assertTrue(self.shell.select('FIXTURE_video'))
+        self.assertTrue(self.shell.load())
+        token = self.shell.permit.token
+        self.assertTrue(self.a.confirm(token,'FIXTURE_before')['ok'])
+        # Renewal before expiry extends the active permit as a positive control.
+        self.clock.advance(1)
+        nonce = self.shell.lease_request()
+        self.assertTrue(self.shell.accept_lease(*self.a.lease(nonce,20)))
+        self.clock.advance(9)
+        self.assertTrue(self.a.confirm(token,'FIXTURE_renewed')['ok'])
+        self.clock.t = self.shell.deadline
+        self.assertFalse(self.a.confirm(token,'FIXTURE_expired')['ok'])
+        self.assertFalse(self.a.renew_permit(token,self.a.epoch,self.clock()+10))
+        self.assertFalse(self.a.confirm(token,'FIXTURE_again')['ok'])
+        n = self.shell.lease_request()
+        self.assertTrue(self.shell.accept_lease(*self.a.lease(n,10)))
+        self.assertFalse(self.a.confirm(token,'FIXTURE_new_lease')['ok'])
+        self.assertFalse(self.shell.start())
+        self.assertFalse(self.player.video or self.player.audio)
+
     def test_identity_and_terminal_invalidation(self):
         self.ready()
         for result in [None, ('FIXTURE_B',True,self.clock()), ('FIXTURE_A',False,self.clock()), ('FIXTURE_A',True,self.clock()-11)]:
@@ -290,24 +396,42 @@ class FixtureTest(unittest.TestCase):
                 with self.subTest(kind=kind,value=value,point=point):
                     path=os.path.join(self.tmp.name, kind+'-'+value+'-'+point+'.sqlite')
                     a=Authority(path)
-                    if value=='off': a.mutate('setup',0,'access',True)
+                    a.request('FIXTURE_B')
+                    if kind == 'decision': a.request('FIXTURE_A')
+                    elif value=='off': a.mutate('setup',0,'access',True)
                     initial=a.state(); expected=initial['revision']
+                    target = {'revision': expected+1, 'access': initial['access'], 'decisions': dict(initial['decisions']), 'pending': list(initial['pending'])}
+                    if kind == 'decision':
+                        target['decisions']['FIXTURE_A'] = 'allow'
+                        target['pending'].remove('FIXTURE_A')
+                    else: target['access'] = value == 'on'
                     result=subprocess.run([sys.executable,'-c',code,path,point,'interrupted',str(expected),kind,value],capture_output=True,text=True,env={'PYTHONPATH':os.getcwd(),'TMPDIR':os.environ['TMPDIR'],'PATH':os.environ.get('PATH','')})
                     self.assertEqual(result.returncode,-9,result.stderr)
-                    read=sqlite3.connect('file:'+path+'?mode=ro',uri=True)
-                    try: rev, access=read.execute('SELECT revision,access FROM state').fetchone()
-                    finally: read.close()
+                    def readonly():
+                        read=sqlite3.connect('file:'+path+'?mode=ro',uri=True)
+                        try:
+                            read.execute('BEGIN')
+                            rev, access=read.execute('SELECT revision,access FROM state WHERE id=1').fetchone()
+                            return {'revision': rev, 'access': bool(access), 'decisions': dict(read.execute('SELECT channel,decision FROM decisions')), 'pending': [row[0] for row in read.execute('SELECT channel FROM pending ORDER BY channel')]}
+                        finally: read.close()
                     committed=point in ('committed_before_publish','published_before_response')
-                    self.assertEqual(rev,expected+int(committed))
-                    restarted=Authority(path)
-                    self.assertEqual(restarted.state()['revision'],rev)
+                    expected_readback = target if committed else initial
+                    self.assertEqual(readonly(),expected_readback)
+                    restarted=Authority(path, clock=self.clock)
+                    self.assertEqual(restarted.state(),expected_readback)
+                    player = PlayerAdapter(self.clock)
+                    shell = Shell(restarted, self.identity, player, self.clock)
+                    self.assertTrue(shell.apply(restarted.state()))
+                    self.assertEqual(shell.state,expected_readback)
+                    self.assertEqual(shell.events[-1][1], expected_readback['revision'])
+                    self.assertFalse(player.video or player.audio)
                     v={'allow':'allow','on':True,'off':False}[value]
                     retry=restarted.mutate('interrupted',expected,kind,v,'FIXTURE_A' if kind=='decision' else None)
                     self.assertTrue(retry['applied'])
-                    self.assertEqual(restarted.state()['revision'],expected+1)
-                    self.assertEqual(restarted.mutate('interrupted',expected,kind,v,'FIXTURE_A' if kind=='decision' else None),retry)
-                    if kind=='access': self.assertEqual(restarted.state()['access'],v)
-                    else: self.assertEqual(restarted.state()['decisions']['FIXTURE_A'],'allow')
+                    self.assertEqual(readonly(),target)
+                    self.assertEqual(restarted.state(),target)
+                    self.assertTrue(shell.apply(restarted.state()))
+                    self.assertFalse(player.video or player.audio)
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)
