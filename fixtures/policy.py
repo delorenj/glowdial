@@ -1,0 +1,394 @@
+"""Disposable FIXTURE-only local policy authority and simulated shell.
+
+Not a YouTube client, transport, player, or security boundary.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from dataclasses import dataclass
+
+
+def _channel(value):
+    if not isinstance(value, str) or not value.startswith('FIXTURE_') or len(value) <= 8:
+        raise ValueError('fixture channel required')
+    return value
+
+
+def _dump(obj):
+    return json.dumps(obj, sort_keys=True, separators=(',', ':'))
+
+
+class NotificationAdapter:
+    def __init__(self, path=None):
+        self.messages = []
+        self.path = path
+        self.lock = threading.Lock()
+
+    def notify(self):
+        with self.lock:
+            self.messages.append('new request')
+            if self.path is not None:
+                with open(self.path, 'a', encoding='utf-8') as out:
+                    out.write('new request\n')
+
+
+class IdentityAdapter:
+    def __init__(self, catalog, clock=time.monotonic, max_age=10):
+        self.catalog, self.clock, self.max_age = catalog, clock, max_age
+        self.results = {}
+
+    def verify(self, video):
+        result = self.results.get(video)
+        expected = self.catalog.get(video)
+        if not expected or not result:
+            return None
+        channel, verified, observed = result
+        if not verified or self.clock() - observed < 0 or self.clock() - observed > self.max_age or channel != expected:
+            return None
+        try:
+            return _channel(channel)
+        except ValueError:
+            return None
+
+
+class PlayerAdapter:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.events = []
+        self.video = self.audio = False
+
+    def record(self, event):
+        self.events.append((event, self.clock()))
+
+    def create(self):
+        self.record('create')
+
+    def prepare(self):
+        self.record('prepare')
+
+    def start(self):
+        self.video = self.audio = True
+        self.record('start')
+
+    def stop(self):
+        self.video = self.audio = False
+        self.record('observed-simulation-stop')
+        self.record('clock')
+
+
+class Authority:
+    """Independent connections serialize writes; callbacks are test-only crash points."""
+    def __init__(self, path, notifier=None, clock=time.monotonic):
+        self.path, self.notifier, self.clock = path, notifier or NotificationAdapter(), clock
+        self.epoch = secrets.token_hex(16)
+        self.key = secrets.token_bytes(32)
+        self.events = []
+        self.permits = {}
+        self.permit_lock = threading.RLock()
+        with closing(self.connect()) as db:
+            db.executescript('''
+            CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL CHECK(revision>=0), access INTEGER NOT NULL CHECK(access IN (0,1)));
+            INSERT OR IGNORE INTO state VALUES (1,0,0);
+            CREATE TABLE IF NOT EXISTS decisions (channel TEXT PRIMARY KEY CHECK(channel GLOB 'FIXTURE_*'), decision TEXT NOT NULL CHECK(decision IN ('allow','deny')));
+            CREATE TABLE IF NOT EXISTS pending (channel TEXT PRIMARY KEY CHECK(channel GLOB 'FIXTURE_*'));
+            CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL);
+            ''')
+
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        db.execute('PRAGMA foreign_keys=ON')
+        return db
+
+    @staticmethod
+    def _state(db):
+        rev, access = db.execute('SELECT revision, access FROM state WHERE id=1').fetchone()
+        return {'revision': rev, 'access': bool(access), 'decisions': dict(db.execute('SELECT channel, decision FROM decisions')), 'pending': [r[0] for r in db.execute('SELECT channel FROM pending ORDER BY channel')]}
+
+    def state(self):
+        with closing(self.connect()) as db:
+            db.execute('BEGIN')
+            result = self._state(db)
+            db.commit()
+            return result
+
+    def request(self, channel):
+        channel = _channel(channel)
+        db = self.connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            decision = db.execute('SELECT decision FROM decisions WHERE channel=?', (channel,)).fetchone()
+            created = False
+            if decision is None:
+                created = db.execute('INSERT OR IGNORE INTO pending(channel) VALUES (?)', (channel,)).rowcount == 1
+            db.commit()
+        finally:
+            db.close()
+        if created:
+            self.notifier.notify()
+        return created
+
+    def mutate(self, key, expected_revision, kind, value, channel=None, hook=lambda _: None):
+        if not isinstance(key, str) or not key:
+            raise ValueError('idempotency key required')
+        if kind == 'decision':
+            _channel(channel)
+            if value not in ('allow', 'deny'):
+                raise ValueError('invalid decision')
+        elif kind == 'access':
+            if type(value) is not bool or channel is not None:
+                raise ValueError('invalid access')
+        else:
+            raise ValueError('invalid action')
+        payload = _dump([expected_revision, kind, value, channel])
+        db = self.connect()
+        try:
+            hook('before_transaction')
+            db.execute('BEGIN IMMEDIATE')
+            prior = db.execute('SELECT payload,result FROM actions WHERE id=?', (key,)).fetchone()
+            if prior:
+                if prior[0] != payload:
+                    result = {'applied': False, 'reason': 'key conflict', 'state': self._state(db)}
+                else:
+                    result = json.loads(prior[1])
+                db.commit()
+                return result
+            current = self._state(db)
+            if current['revision'] != expected_revision:
+                result = {'applied': False, 'reason': 'not applied', 'state': current}
+            else:
+                if kind == 'decision':
+                    db.execute('INSERT INTO decisions VALUES (?,?) ON CONFLICT(channel) DO UPDATE SET decision=excluded.decision', (channel, value))
+                    db.execute('DELETE FROM pending WHERE channel=?', (channel,))
+                else:
+                    db.execute('UPDATE state SET access=? WHERE id=1', (int(value),))
+                db.execute('UPDATE state SET revision=revision+1 WHERE id=1')
+                result = {'applied': True, 'state': self._state(db)}
+            db.execute('INSERT INTO actions VALUES (?,?,?)', (key, payload, _dump(result)))
+            hook('writes_before_commit')
+            db.commit()
+            hook('committed_before_publish')
+            if result['applied']:
+                self.events.append(('committed-intent', self.clock(), result['state']['revision']))
+            hook('published_before_response')
+            return result
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _sign(self, payload):
+        return hmac.new(self.key, _dump(payload).encode(), hashlib.sha256).hexdigest()
+
+    def lease(self, nonce, duration):
+        if not 0 < duration <= 30:
+            raise ValueError('invalid duration')
+        state = self.state()
+        issued = self.clock()
+        body = {'nonce': nonce, 'revision': state['revision'], 'access': state['access'], 'issued': issued, 'duration': duration, 'expiry': issued + duration, 'epoch': self.epoch}
+        return body, self._sign(body)
+
+    def valid(self, body, signature):
+        return body.get('epoch') == self.epoch and hmac.compare_digest(self._sign(body), signature)
+
+    def issue_permit(self, identity, video, channel, revision, lease_epoch, deadline):
+        if lease_epoch != self.epoch or self.clock() >= deadline or identity.verify(video) != channel:
+            return None
+        db = self.connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            state = self._state(db)
+            if (lease_epoch != self.epoch or self.clock() >= deadline or identity.verify(video) != channel
+                    or not state['access'] or state['revision'] != revision or state['decisions'].get(channel) != 'allow'):
+                db.commit()
+                return None
+            token = secrets.token_hex(16)
+            with self.permit_lock:
+                self.permits[token] = (channel, revision)
+            db.commit()
+            return token
+        finally:
+            db.close()
+
+    def end_permit(self, token):
+        with self.permit_lock:
+            self.permits.pop(token, None)
+
+    def confirm(self, token, nonce):
+        # BEGIN IMMEDIATE serializes confirmation with parent writes.
+        db = self.connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            state = self._state(db)
+            with self.permit_lock:
+                permit = self.permits.get(token)
+            ok = bool(permit and state['access'] and state['decisions'].get(permit[0]) == 'allow' and state['revision'] == permit[1])
+            db.commit()
+            return {'nonce': nonce, 'ok': ok}
+        finally:
+            db.close()
+
+
+class ParentBoundary:
+    DISCLOSURE = 'Approval covers the whole channel and all future uploads.'
+    def __init__(self, authority):
+        self.authority = authority
+
+    def submit(self, method, authenticated, authorized, csrf, key, revision, kind, value, channel=None):
+        if method != 'POST' or not authenticated or not authorized or csrf != 'FIXTURE_CSRF':
+            return {'applied': False, 'reason': 'not applied', 'state': self.authority.state()}
+        return self.authority.mutate(key, revision, kind, value, channel)
+
+    def preview(self):
+        return self.DISCLOSURE
+
+
+@dataclass
+class Permit:
+    video: str
+    channel: str
+    revision: int
+    token: str
+    live: bool = True
+
+
+class Shell:
+    def __init__(self, authority, identity, player, clock=time.monotonic, maximum=30, margin=0.01, stop_latency=0):
+        if not 0 < maximum <= 30 or not .01 <= margin < 1 or stop_latency < 0:
+            raise ValueError('invalid lease settings')
+        self.authority, self.identity, self.player, self.clock = authority, identity, player, clock
+        self.maximum, self.margin, self.stop_latency = maximum, margin, stop_latency
+        self.state = None
+        self.deadline = None
+        self.pending_lease = None
+        self.lease_epoch = None
+        self.permit = None
+        self.connected = True
+        self.lock = threading.RLock()
+        self.events = []
+
+    def stop(self, reason):
+        if self.permit:
+            self.permit.live = False
+            self.authority.end_permit(self.permit.token)
+        self.events.append(('invalidate', reason, self.clock()))
+        self.events.append(('disarm', reason, self.clock()))
+        self.player.stop()
+        self.events.append(('stopped', reason, self.clock()))
+
+    def apply(self, state):
+        with self.lock:
+            if self.state and state['revision'] < self.state['revision']:
+                return False
+            old = self.state
+            if old and state['revision'] == old['revision']:
+                return state == old
+            gap = old is not None and state['revision'] != old['revision'] + 1
+            affected = self.permit and (not state['access'] or state['decisions'].get(self.permit.channel) != 'allow')
+            if gap or affected or not state['access']:
+                self.stop('state')
+                self.deadline = None
+            self.state = state
+            self.events.append(('ack', state['revision'], self.clock()))
+            return True
+
+    def disconnect(self):
+        with self.lock:
+            self.connected = False
+            self.pending_lease = None
+            self.deadline = None
+            self.stop('disconnect')
+
+    def lease_request(self):
+        with self.lock:
+            self.tick()
+            nonce = secrets.token_hex(16)
+            self.pending_lease = (nonce, self.clock())
+            return nonce
+
+    def accept_lease(self, body, signature):
+        with self.lock:
+            self.tick()
+            pending = self.pending_lease
+            if not self.connected or not pending or body.get('nonce') != pending[0] or not self.authority.valid(body, signature):
+                return False
+            self.pending_lease = None
+            duration = body.get('duration', 0)
+            if not isinstance(duration, (int, float)) or not 0 < duration <= self.maximum or body.get('expiry') != body.get('issued') + duration:
+                return False
+            if not self.state or body['revision'] < self.state['revision']:
+                return False
+            if body['revision'] > self.state['revision']:
+                self.stop('newer lease')
+                self.deadline = None
+                return False
+            deadline = pending[1] + duration * (1 - self.margin)
+            if not body['access'] or not self.state['access'] or self.clock() + self.stop_latency >= deadline:
+                return False
+            self.deadline = deadline
+            self.lease_epoch = body['epoch']
+            return True
+
+    def tick(self):
+        with self.lock:
+            if self.deadline is not None and (self.lease_epoch != self.authority.epoch or self.clock() + self.stop_latency >= self.deadline):
+                self.stop('lease')
+                self.deadline = None
+
+    def select(self, video):
+        with self.lock:
+            self.stop('new selection')
+            channel = self.identity.verify(video)
+            if channel is None or not self.connected or self.lease_epoch != self.authority.epoch or not self.state or not self.state['access'] or self.deadline is None or self.clock() + self.stop_latency >= self.deadline:
+                return False
+            decision = self.state['decisions'].get(channel)
+            if decision is None:
+                self.authority.request(channel)
+                return False
+            if decision != 'allow':
+                return False
+            token = self.authority.issue_permit(self.identity, video, channel, self.state['revision'], self.lease_epoch, self.deadline)
+            if token is None:
+                return False
+            self.permit = Permit(video, channel, self.state['revision'], token)
+            return True
+
+    def _live(self):
+        return bool(self.connected and self.lease_epoch == self.authority.epoch and self.permit and self.permit.live and self.deadline is not None and self.clock() + self.stop_latency < self.deadline and self.identity.verify(self.permit.video) == self.permit.channel)
+
+    def load(self):
+        with self.lock:
+            if not self._live():
+                self.stop('invalid load')
+                return False
+            self.player.create()
+            if not self._live():
+                self.stop('invalid prepare')
+                return False
+            self.player.prepare()
+            return True
+
+    def start(self, window=1, hook=lambda: None):
+        if not 0 < window <= 1:
+            raise ValueError('invalid confirmation window')
+        with self.lock:
+            if not self._live():
+                self.stop('invalid start')
+                return False
+            if self.permit is None:
+                return False
+            nonce, sent = secrets.token_hex(16), self.clock()
+            reply = self.authority.confirm(self.permit.token, nonce)
+            hook()
+            if not reply['ok'] or reply['nonce'] != nonce or self.clock() - sent > window or not self._live():
+                self.stop('confirmation')
+                return False
+            self.player.start()
+            return True

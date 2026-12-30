@@ -1,0 +1,313 @@
+"""FIXTURE host-only unit tests; never connects to a real device or service."""
+import concurrent.futures
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+from fixtures.policy import Authority, IdentityAdapter, NotificationAdapter, ParentBoundary, PlayerAdapter, Shell
+
+
+class Clock:
+    def __init__(self): self.t = 100.0
+    def __call__(self): return self.t
+    def advance(self, n): self.t += n
+
+
+class FixtureTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ['TMPDIR'])
+        self.path = os.path.join(self.tmp.name, 'fixture.sqlite')
+        self.clock = Clock()
+        self.notification_path = os.path.join(self.tmp.name, 'FIXTURE-notifications.txt')
+        self.notify = NotificationAdapter(self.notification_path)
+        self.a = Authority(self.path, self.notify, self.clock)
+        self.parent = ParentBoundary(self.a)
+        self.identity = IdentityAdapter({'FIXTURE_video': 'FIXTURE_A', 'FIXTURE_future': 'FIXTURE_A', 'FIXTURE_b': 'FIXTURE_B'}, self.clock)
+        for video, channel in self.identity.catalog.items():
+            self.identity.results[video] = (channel, True, self.clock())
+        self.player = PlayerAdapter(self.clock)
+        self.shell = Shell(self.a, self.identity, self.player, self.clock, stop_latency=.25)
+        self.shell.apply(self.a.state())
+
+    def tearDown(self): self.tmp.cleanup()
+
+    def change(self, key, kind, value, channel=None):
+        return self.a.mutate(key, self.a.state()['revision'], kind, value, channel)
+
+    def ready(self):
+        self.change('allow', 'decision', 'allow', 'FIXTURE_A')
+        self.change('on', 'access', True)
+        # Two missed revisions make the shell fail closed before taking state.
+        self.shell.apply(self.a.state())
+        nonce = self.shell.lease_request()
+        self.assertTrue(self.shell.accept_lease(*self.a.lease(nonce, 10)))
+
+    def play(self):
+        self.assertTrue(self.shell.select('FIXTURE_video'))
+        self.assertTrue(self.shell.load())
+        self.assertTrue(self.shell.start())
+
+    def test_empty_state_requests_dedup_and_denied(self):
+        self.assertEqual(self.a.state(), {'revision': 0, 'access': False, 'decisions': {}, 'pending': []})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            created = list(pool.map(lambda _: self.a.request('FIXTURE_A'), range(16)))
+        self.assertEqual(sum(created), 1)
+        self.assertEqual(self.notify.messages, ['new request'])
+        with open(self.notification_path, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'new request\n')
+        self.assertEqual(self.a.state()['revision'], 0)
+        self.change('deny', 'decision', 'deny', 'FIXTURE_A')
+        self.assertFalse(self.a.request('FIXTURE_A'))
+        self.assertEqual(self.notify.messages, ['new request'])
+        with self.assertRaises(ValueError): self.a.request('UC_real')
+
+    def test_parent_boundary_stale_duplicate_disclosure(self):
+        self.assertIn('whole channel', self.parent.preview())
+        self.assertIn('future uploads', self.parent.preview())
+        for method, auth, rights, csrf in [('GET',True,True,'FIXTURE_CSRF'), ('POST',False,True,'FIXTURE_CSRF'), ('POST',True,False,'FIXTURE_CSRF'), ('POST',True,True,None), ('POST',True,True,'wrong')]:
+            self.assertFalse(self.parent.submit(method,auth,rights,csrf,'x',0,'access',True)['applied'])
+        first = self.parent.submit('POST',True,True,'FIXTURE_CSRF','x',0,'access',True)
+        self.assertTrue(first['applied'])
+        self.change('off','access',False)
+        self.assertEqual(self.parent.submit('POST',True,True,'FIXTURE_CSRF','x',0,'access',True), first)
+        conflict = self.parent.submit('POST',True,True,'FIXTURE_CSRF','x',0,'access',False)
+        self.assertEqual(conflict['reason'], 'key conflict')
+        stale = self.parent.submit('POST',True,True,'FIXTURE_CSRF','stale',0,'decision','allow','FIXTURE_A')
+        self.assertEqual(stale['reason'],'not applied')
+        self.assertEqual(stale['state']['revision'],2)
+        self.assertFalse(self.a.state()['access'])
+
+    def test_pending_and_decisions_survive_restart_off(self):
+        self.a.request('FIXTURE_B')
+        self.change('allow', 'decision', 'allow', 'FIXTURE_A')
+        self.change('on', 'access', True)
+        self.change('off', 'access', False)
+        reopened = Authority(self.path, clock=self.clock)
+        self.assertEqual(reopened.state(), self.a.state())
+        self.assertEqual(reopened.state()['pending'], ['FIXTURE_B'])
+        self.assertFalse(reopened.state()['access'])
+        shell = Shell(reopened, self.identity, self.player, self.clock)
+        shell.apply(reopened.state())
+        self.assertFalse(shell.select('FIXTURE_video'))
+        self.assertFalse(self.player.video or self.player.audio)
+
+    def test_revoke_end_and_new_selection(self):
+        self.ready(); self.play()
+        revoke = self.change('revoke','decision','deny','FIXTURE_A')
+        self.shell.apply(revoke['state'])
+        self.assertFalse(self.player.video or self.player.audio)
+        self.assertFalse(self.shell.permit.live)
+        self.change('allow-again','decision','allow','FIXTURE_A')
+        self.shell.apply(self.a.state())
+        self.assertFalse(self.shell.start())
+        n = self.shell.lease_request()
+        self.assertTrue(self.shell.accept_lease(*self.a.lease(n,10)))
+        self.play()
+
+    def test_concurrent_identical_actions_and_key_reuse(self):
+        def run(_):
+            return self.a.mutate('same', 0, 'access', True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as p:
+            results = list(p.map(run, range(16)))
+        self.assertTrue(all(item == results[0] for item in results))
+        self.assertEqual(self.a.state()['revision'], 1)
+        self.assertEqual(self.a.mutate('same', 0, 'access', False)['reason'], 'key conflict')
+        self.assertTrue(self.a.state()['access'])
+
+    def test_off_cannot_overlap_final_start(self):
+        self.ready()
+        self.assertTrue(self.shell.select('FIXTURE_video'))
+        self.assertTrue(self.shell.load())
+        inside, release = threading.Event(), threading.Event()
+        def hold():
+            inside.set()
+            self.assertTrue(release.wait(5))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            started = pool.submit(self.shell.start, 1, hold)
+            self.assertTrue(inside.wait(5))
+            off = self.change('off', 'access', False)
+            applied = pool.submit(self.shell.apply, off['state'])
+            self.assertFalse(applied.done())
+            release.set()
+            self.assertTrue(started.result(5))
+            self.assertTrue(applied.result(5))
+        self.assertFalse(self.player.video or self.player.audio)
+        self.assertEqual(self.shell.events[-1][0], 'ack')
+        self.assertFalse(self.shell.permit.live)
+
+    def test_explicit_lease_bounds_and_old_state(self):
+        self.ready(); self.play()
+        old = self.shell.deadline
+        n = self.shell.lease_request()
+        body, sig = self.a.lease(n, 10)
+        body['duration'] = 31
+        body['expiry'] = body['issued'] + 31
+        sig = self.a._sign(body)
+        self.assertFalse(self.shell.accept_lease(body, sig))
+        self.assertEqual(self.shell.deadline, old)
+        n = self.shell.lease_request()
+        body, sig = self.a.lease(n, 10)
+        body['revision'] -= 1
+        sig = self.a._sign(body)
+        self.assertFalse(self.shell.accept_lease(body, sig))
+        self.assertEqual(self.shell.deadline, old)
+        self.shell.authority = Authority(self.path, clock=self.clock)
+        self.shell.tick()
+        self.assertFalse(self.player.video or self.player.audio)
+        self.assertFalse(self.shell.permit.live)
+
+    def test_late_renewal_never_revives_expired_permit(self):
+        self.ready(); self.play()
+        nonce = self.shell.lease_request()
+        reply = self.a.lease(nonce, 30)
+        old_permit = self.shell.permit
+        self.clock.t = self.shell.deadline + .01
+        self.assertTrue(self.shell.accept_lease(*reply))
+        self.assertFalse(old_permit.live)
+        self.assertFalse(self.player.video or self.player.audio)
+        self.assertFalse(self.shell.load())
+
+    def test_concurrent_conflicting_same_revision(self):
+        barrier = threading.Barrier(2)
+        def run(item):
+            barrier.wait()
+            return self.a.mutate(item, 0, 'decision', item, 'FIXTURE_A')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as p:
+            results = list(p.map(run, ['allow','deny']))
+        self.assertEqual(sum(r['applied'] for r in results),1)
+        self.assertEqual(self.a.state()['revision'],1)
+        self.assertEqual(self.a.state()['decisions']['FIXTURE_A'], next(r['state']['decisions']['FIXTURE_A'] for r in results if r['applied']))
+
+    def test_late_actions_and_new_approval_no_autostart(self):
+        self.change('deny','decision','deny','FIXTURE_A')
+        self.assertFalse(self.a.mutate('held', 0, 'decision','allow','FIXTURE_A')['applied'])
+        self.assertFalse(self.a.mutate('held', 0, 'decision','allow','FIXTURE_A')['applied'])
+        rev = self.a.state()['revision']
+        self.change('off','access',False)
+        self.assertFalse(self.a.mutate('held2',rev,'decision','allow','FIXTURE_A')['applied'])
+        self.change('newallow','decision','allow','FIXTURE_A')
+        self.change('newon','access',True)
+        self.shell.apply(self.a.state())
+        self.assertFalse(self.player.video)
+        n = self.shell.lease_request()
+        self.assertTrue(self.shell.accept_lease(*self.a.lease(n,10)))
+        self.assertTrue(self.shell.select('FIXTURE_future'))
+        self.assertTrue(self.shell.load())
+        self.assertTrue(self.shell.start())
+
+    def test_identity_and_terminal_invalidation(self):
+        self.ready()
+        for result in [None, ('FIXTURE_B',True,self.clock()), ('FIXTURE_A',False,self.clock()), ('FIXTURE_A',True,self.clock()-11)]:
+            self.identity.results['FIXTURE_video'] = result
+            before = len([e for e in self.player.events if e[0]=='create'])
+            self.assertFalse(self.shell.select('FIXTURE_video'))
+            self.assertEqual(before,len([e for e in self.player.events if e[0]=='create']))
+        self.identity.results['FIXTURE_video'] = ('FIXTURE_A',True,self.clock())
+        self.assertTrue(self.shell.select('FIXTURE_video'))
+        old = self.shell.permit
+        self.identity.results['FIXTURE_video'] = ('FIXTURE_B',True,self.clock())
+        self.assertFalse(self.shell.load())
+        self.assertFalse(old.live)
+        self.identity.results['FIXTURE_video'] = ('FIXTURE_A',True,self.clock())
+        self.assertFalse(self.shell.load())
+        self.play()
+        self.shell.disconnect()
+        self.assertFalse(self.player.video or self.player.audio)
+        self.assertFalse(self.shell.permit.live)
+
+    def test_off_ack_and_confirmation(self):
+        self.ready(); self.play()
+        off = self.change('off','access',False)
+        self.assertTrue(self.player.video)  # committed intent is distinct from shell application
+        self.assertEqual(self.a.events[-1][0], 'committed-intent')
+        self.shell.apply(off['state'])
+        self.assertFalse(self.player.video or self.player.audio)
+        self.assertEqual([x[0] for x in self.shell.events[-4:]], ['invalidate','disarm','stopped','ack'])
+        self.assertEqual(self.shell.events[-1][1],off['state']['revision'])
+        self.assertFalse(self.shell.start())
+        self.change('on2','access',True)
+        self.shell.apply(self.a.state())
+        self.assertFalse(self.player.video)
+
+    def test_confirmation_after_commit_and_expired(self):
+        self.ready()
+        self.assertTrue(self.shell.select('FIXTURE_video')); self.assertTrue(self.shell.load())
+        self.change('off','access',False)
+        self.assertFalse(self.shell.start())
+        self.assertFalse(self.player.video)
+        self.change('on2','access',True); self.shell.apply(self.a.state())
+        n=self.shell.lease_request(); self.assertTrue(self.shell.accept_lease(*self.a.lease(n,10)))
+        self.assertTrue(self.shell.select('FIXTURE_video')); self.assertTrue(self.shell.load())
+        self.assertFalse(self.shell.start(hook=lambda: self.clock.advance(1.01)))
+        self.assertFalse(self.player.video)
+
+    def test_lease_latest_delayed_tampered_replay_and_restart(self):
+        self.ready(); self.play()
+        old = self.shell.deadline
+        n1 = self.shell.lease_request(); r1 = self.a.lease(n1,10)
+        n2 = self.shell.lease_request(); r2 = self.a.lease(n2,10)
+        self.assertFalse(self.shell.accept_lease(*r1)); self.assertEqual(self.shell.deadline,old)
+        body,sig = r2; altered = dict(body, duration=20)
+        self.assertFalse(self.shell.accept_lease(altered,sig)); self.assertEqual(self.shell.deadline,old)
+        self.assertTrue(self.shell.accept_lease(body,sig))
+        self.assertFalse(self.shell.accept_lease(body,sig))
+        n=self.shell.lease_request(); delayed=self.a.lease(n,1); self.clock.advance(1)
+        self.assertFalse(self.shell.accept_lease(*delayed))
+        n=self.shell.lease_request(); wrong=Authority(self.path, clock=self.clock).lease(n,10)
+        self.assertFalse(self.shell.accept_lease(*wrong))
+        n=self.shell.lease_request(); oldreply=self.a.lease(n,10)
+        self.shell.authority = Authority(self.path, clock=self.clock)
+        self.assertFalse(self.shell.accept_lease(*oldreply))
+        self.clock.t=old-.25; self.shell.tick()
+        self.assertFalse(self.player.video or self.player.audio)
+        self.assertLessEqual(self.player.events[-2][1],old)
+
+    def test_revision_gap_older_and_lease_newer(self):
+        self.ready(); self.play()
+        older = {'revision':0,'access':False,'decisions':{},'pending':[]}
+        self.assertFalse(self.shell.apply(older)); self.assertTrue(self.player.video)
+        self.change('off','access',False); self.change('on2','access',True)
+        n=self.shell.lease_request()
+        self.assertFalse(self.shell.accept_lease(*self.a.lease(n,10)))
+        self.assertFalse(self.player.video); self.assertFalse(self.shell.permit.live)
+        self.shell.apply(self.a.state()); self.assertFalse(self.player.video)
+
+    def test_constraint_rollback(self):
+        # Force an actual constraint error within the authority transaction via trigger.
+        with self.a.connect() as db:
+            db.execute("CREATE TRIGGER fail_action BEFORE INSERT ON actions BEGIN SELECT RAISE(ABORT, 'FIXTURE rollback'); END")
+        with self.assertRaises(sqlite3.IntegrityError): self.change('bad','access',True)
+        self.assertEqual(self.a.state()['revision'],0); self.assertFalse(self.a.state()['access'])
+
+    def test_process_kill_boundaries_and_readonly_restart(self):
+        code = '''import os,sys,signal\nfrom fixtures.policy import Authority\na=Authority(sys.argv[1])\ndef hook(point):\n if point == sys.argv[2]: os.kill(os.getpid(),signal.SIGKILL)\na.mutate(sys.argv[3], int(sys.argv[4]), sys.argv[5], {"allow":"allow","on":True,"off":False}[sys.argv[6]], "FIXTURE_A" if sys.argv[5]=="decision" else None, hook)\n'''
+        for kind, value in [('decision','allow'), ('access','on'), ('access','off')]:
+            for point in ['before_transaction','writes_before_commit','committed_before_publish','published_before_response']:
+                with self.subTest(kind=kind,value=value,point=point):
+                    path=os.path.join(self.tmp.name, kind+'-'+value+'-'+point+'.sqlite')
+                    a=Authority(path)
+                    if value=='off': a.mutate('setup',0,'access',True)
+                    initial=a.state(); expected=initial['revision']
+                    result=subprocess.run([sys.executable,'-c',code,path,point,'interrupted',str(expected),kind,value],capture_output=True,text=True,env={'PYTHONPATH':os.getcwd(),'TMPDIR':os.environ['TMPDIR'],'PATH':os.environ.get('PATH','')})
+                    self.assertEqual(result.returncode,-9,result.stderr)
+                    read=sqlite3.connect('file:'+path+'?mode=ro',uri=True)
+                    try: rev, access=read.execute('SELECT revision,access FROM state').fetchone()
+                    finally: read.close()
+                    committed=point in ('committed_before_publish','published_before_response')
+                    self.assertEqual(rev,expected+int(committed))
+                    restarted=Authority(path)
+                    self.assertEqual(restarted.state()['revision'],rev)
+                    v={'allow':'allow','on':True,'off':False}[value]
+                    retry=restarted.mutate('interrupted',expected,kind,v,'FIXTURE_A' if kind=='decision' else None)
+                    self.assertTrue(retry['applied'])
+                    self.assertEqual(restarted.state()['revision'],expected+1)
+                    self.assertEqual(restarted.mutate('interrupted',expected,kind,v,'FIXTURE_A' if kind=='decision' else None),retry)
+                    if kind=='access': self.assertEqual(restarted.state()['access'],v)
+                    else: self.assertEqual(restarted.state()['decisions']['FIXTURE_A'],'allow')
+
+
+if __name__ == '__main__': unittest.main(verbosity=2)
