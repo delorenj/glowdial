@@ -24,32 +24,127 @@ The Mobile Deploy Hub owner has accepted eventual Android release integration an
 3. **Timing and offline behavior:** the proposed 30-second authenticated ON freshness lease is neither measured nor parent-agreed. It is a communications-safety bound, not a viewing timer. Measure connected intent commit and TV/video/audio-stop acknowledgement separately. Disconnected OFF cannot be instantaneous.
 4. **Evidence:** requirements and historical previews are not prototype results, YouTube protection or device-wide containment. No runtime prototype or experiment was executed for the adoption. A completed planning handoff is not a running implementation.
 
-## Proposed bounded fixture control-loop prototype
+## Bounded fixture experiments
 
-A disposable host control service and SQLite database, a disposable Android TV emulator shell and a phone-sized authenticated parent web UI form the proposed experiment boundary. This is not an existing working app and requires independent review of the exact boundary before mutating prototype work. Label every catalog entry, identity and media clip **FIXTURE**; fixture channel IDs do not establish YouTube identity validation.
+These are the only experiments put forward for approval. Every catalog entry, identity, credential and media clip is synthetic and labelled **FIXTURE**. All results below are planned; none has been run.
 
-| Planned check | Required evidence, not yet produced |
+### Boundary
+
+Everything runs on one development host inside one disposable environment that has **no network interface except its own loopback**, for example a container started with networking off. Isolation therefore does not depend on every program behaving. The host's own interfaces, routes, firewall and DNS are not changed.
+
+| Part | Permitted | Not permitted |
+| --- | --- | --- |
+| Control service | One process started for the run, listening on the environment's loopback only | Any other listener or outbound destination |
+| Database | A new, empty SQLite file in the run's own temporary directory | Opening, copying or importing an existing database |
+| TV shell | A disposable Android TV emulator created for the run, with no account signed in, addressed by its emulator serial | A physical or network-attached device, or an existing emulator profile |
+| Parent browser | A throwaway browser profile at phone size, open only on the loopback parent page | A saved profile, a real account or any other site |
+| Notification stub | A local recorder that appends each message to a run file | An ntfy client, a topic, a push service or a real phone |
+| Fault relay | A loopback relay between shell and service that can hold, delay, drop, reorder and replay messages | Changing host network settings to create a fault |
+| Media | Short clips generated for the run, with an audible tone, served by the control service | YouTube or any third-party media |
+
+Fixture channel IDs start with `FIXTURE_` and never with `UC`, so a fixture ID cannot be mistaken for a real channel. The identity lookup is a local stub behind the interface a real lookup would later use.
+
+**Preflight.** Record each check before the first action. Any failure, or any check that cannot be observed, aborts the run.
+
+1. The environment lists only a loopback interface and has no route out.
+2. A canary listener outside the environment answers a throwaway environment that has networking on, and receives nothing when the run's service, browser and emulator each try to reach it. The first half proves the canary would have caught a leak.
+3. The device list contains exactly the run's own emulator. Any physical, network-attached or unrecognised device aborts the run.
+4. The database path is new and inside the run directory, and its first readback is empty: no decisions, access OFF.
+5. Every configured identity, channel and credential is in the run's synthetic list. Any `UC` channel ID, real account, household name or production hostname aborts the run.
+6. The notification stub is the only configured notification target.
+
+Repeat checks 1, 3 and 5 after the run. If either pass finds a violation, stop, discard the run's results and report the boundary failure. Never fix the host or network to make a check pass.
+
+### Rules every experiment tests
+
+**Load permit.** A selection may create a player, preview or audio only while it holds a live permit. The service issues a permit for one selection after it checks, against its current committed revision, that access is ON, the video's canonical channel identity is verified and that channel is allowed. The shell checks that the permit is still live, and that its lease has not expired, before creating a player, before preparing media and before starting playback. OFF, revocation of that channel, lease expiry, disconnection, a new selection and a restart each end the permit for good. A permit that has ended never becomes live again, even if access returns to ON.
+
+**Stop order.** When the shell applies OFF or a revocation it (1) ends the affected permits, (2) cancels or disarms pending loads, (3) stops the player and shows the clock, and only then (4) sends its acknowledgement with the revision it applied. The commit, the acknowledgement and the observed end of audio are three separate records with separate times. An acknowledgement is not evidence that audio stopped.
+
+**Revision.** There is one revision number. Each accepted decision or switch change adds exactly one, in the same transaction as the change itself. A rejected or duplicate action adds nothing. Requests created by a child selection are stored in a transaction but do not change permissions or the revision.
+
+**Lease.** The shell asks for a lease using a new random value and records its own monotonic time when it *sends* the request. The service's authenticated reply repeats that value and states the revision, access state, issue time, duration and expiry. The shell's deadline is its send time plus the stated duration. Because the service can only issue after the request was sent, this deadline is never later than the original expiry, however long the reply was delayed. It needs no agreement between the two wall clocks. It does assume that:
+
+- both monotonic clocks run at nearly the same rate; the run measures and records the difference;
+- the shell's clock keeps counting while the device sleeps;
+- a service restart voids every lease issued before it.
+
+Only a reply to the shell's latest outstanding request can set a deadline. An ON message that arrives any other way, including an authentic one delivered late or replayed, never creates or extends a lease; it can only prompt a new request. OFF and revocation messages take effect at once, if authentic and newer than the applied revision.
+
+Thirty seconds is the proposed maximum duration. It is unmeasured, not agreed by the parent and not a viewing timer. A run may use it, or a shorter value, as a recorded test setting.
+
+### Experiments
+
+Each result is **pass**, **fail** or **untested**. If the evidence cannot be observed, the result is untested, never a pass. "Zero loads" needs two independent records to agree: the shell's player-creation log and the service's media-request log. Audio is judged from the emulator's audio output or the system's active-playback state, not from the player's own paused flag. Each negative case needs a positive control in the same run: a permitted selection that does play and is seen by the same instruments.
+
+**E1–E3 and E8 need only the host parts, except where the shell is named. E4–E7 also need the emulator.** The host-only part of any experiment may run first; it earns a result only for the part it exercised.
+
+| Experiment | What is done | Required evidence | Fails if |
+| --- | --- | --- | --- |
+| **E1 Unknown and denied** | Select the same unknown channel twice, then deny it and select it again. | One pending request, one stub notification, zero loads. After denial, further selections add no request and no notification. | Any load, or a second request or notification. |
+| **E2 Parent decisions** | Send approve, deny, ON and OFF as a valid request, then: signed out; signed in without parent rights; as a GET; with a missing or wrong CSRF token; as a duplicate; from a stale revision; and as two conflicting requests at once. | The valid request changes state once. Before the parent submits an approval, the page says it covers the whole channel and its future uploads. Every other case leaves decisions, switch and revision unchanged. A duplicate returns the first result. A stale or losing action is shown to the parent as *not applied*, with the current state. | Any refused case changes state or the revision, or a refusal looks like success. |
+| **E3 Durable authority** | For each of a decision, ON and OFF: kill the service before the transaction, after its writes but before commit, after commit but before publishing, and after publishing but before replying to the parent. Also force a rollback with a constraint error. Restart and read back. | A separate read-only connection, the service's answer and, where connected, the shell agree on both state and revision. Before commit: the old state with the old revision. After commit: the new state with the next revision, delivered on reconnect. Retrying the interrupted request applies it at most once. | State and revision disagree, the revision goes down or skips, or an old ON or permission returns. |
+| **E4 Identity and navigation** | Run each identity case below through each fixture route below. | A verified, allowed video plays. Every other case makes zero loads, and the log shows the identity check before any player is created. | Any load without a live permit, or a check that happens after the load. |
+| **E5 OFF and revocation** | Apply OFF, and separately revoke the channel, while media is playing and while a load is held at each point: waiting for identity; permit issued but no player; player created but media not prepared; media prepared but not started; and queued next. Release the held step after the acknowledgement. Repeat with OFF followed quickly by ON before release. | Video and audio stop, the clock appears and the parent page still works. The held load never starts. Records follow the stop order above. Revoked items leave the queue; a different allowed channel can still be selected and played. | Any video or audio starts after the shell applied the change, or the acknowledgement comes before step 3. |
+| **E6 No implicit restart** | From the clock, deliver ON, an approval, a late notification, a reconnect, a service restart and a shell restart, each separately and with a selection made earlier. | The clock stays until a child makes a new selection that earns a new permit. Startup shows the clock until fresh state arrives. | Anything plays without a new selection. |
+| **E7 Lease, partition and replay** | While media plays: drop the link; delay a genuine lease reply until after its deadline; replay an old ON; reorder ON and OFF; alter a reply; sign one with the wrong key; restart the service; change the wall clock in the emulator only; and put the emulator to sleep past the deadline. | Video and audio have ended by the original deadline in every case that prevents renewal. Late, replayed, altered or wrongly signed replies change nothing. On waking, the clock appears before any frame or sound. Record the deadline, the stop time and the clock-rate difference. | Playback continues past the original deadline, or a late or replayed message extends it. |
+| **E8 Notification stub** | Lose, duplicate and delay stub messages, and open the link signed out and signed in. | The message says only "new request". It and its link contain no channel, video, child detail, credential or token. Opening the link shows sign-in or the request page and changes nothing. | Any state change from a message, link or GET, or any extra detail in the message. |
+
+**Identity cases for E4:** verified and allowed; verified and denied; missing; mismatched (the catalog says channel A, the lookup says channel B); same display name but a different channel; stale (the lookup result is older than the age limit recorded for the run); lookup unavailable; and identity that changes between selection and load. Fixture identities are fixed for the run, so the same video always starts from the same expected channel. The age limit is a test setting, not a product decision.
+
+**Routes for E4:**
+
+| Route | In the fixture |
 | --- | --- |
-| Select the same unknown channel twice | Zero player, preview and audio loads; one durable pending request; one bounded stub notification; denial blocks later selections without repeated alerts. |
-| Parent approve/deny | Authenticated explicit POST, authorization and CSRF checks; whole-channel scope disclosed; unauthenticated, GET, duplicate and stale actions cannot mutate policy. |
-| Durable authority | Transactional SQLite decisions, OFF and revision readback after service and shell restart; clock-only startup until fresh authenticated state. |
-| Managed OFF and revocation | Approved fixture media stops video **and audio**, clock appears, parent control remains; record intent commit and shell acknowledgement separately. |
-| No implicit restart | ON, approval, late notifications and reconnect do not auto-resume; a fresh allowed selection is necessary. |
-| Partition and replay | Delayed/reordered events and expired freshness lease fail closed; record monotonic deadlines, observed stop bounds, failures and limits. |
+| First selection, next item and autoplay, queue, playlist with mixed channels, related tile, deep link into the shell, remote play/next/previous keys | Exercised with fixture items |
+| Shorts, live, links out to another app or player, casting, dedicated app buttons on a remote | Not present in the fixture: record **untested**, not "demonstrably unavailable" |
 
-Use local stub notification evidence first, not real private-topic delivery. Do not contact YouTube, a household device or a production service merely to fill this matrix. Actual private delivery and real supported playback require their own reviewed boundary. The local display clock adds no recurring infrastructure clock. Fixture outcomes prove only the tested control design, not real playback enforcement or physical containment.
+**Connected OFF** has no agreed time limit, so E5 reports measured times, including the gap between commit and the shell applying it, and gives no verdict on whether they are fast enough. During that gap an already issued permit can still start playback; the lease deadline is the outer limit.
+
+### Stop rules and records
+
+Stop the whole run, not just the experiment, if a load happens without a live permit, audio starts after an acknowledgement, a revision goes down, state and revision disagree, or a boundary check fails. Keep the evidence, record the failure and do not rerun until the cause is known. A code fix within the approved boundary may be rerun; a change to a rule, boundary or required evidence needs a new independent review.
+
+Record the reviewed plan version, the code version, preflight results, settings, ordered event log, media-request log, database readback and the result per case. Plain files in the run directory are enough. They stay private; the run's database, emulator, browser profile and credentials are deleted afterwards.
+
+### What fixture results cannot show
+
+They say nothing about real YouTube identity, playback, policy permission, notification delivery, a physical TV or device-wide containment. They also do not cover:
+
+- **Transport encryption.** Loopback traffic tests message authentication only. The contract still requires encrypted TV and parent connections before any use outside the fixture.
+- **Power loss.** Killing a process does not prove that data survives a power cut or failing storage.
+- **Restored databases.** Recovering from an older database backup, whose revision would be behind the TV's, is not designed yet.
 
 ## Open gates for independent review
 
-Independently review the exact experiments, evidence and stop rules before mutating prototype work. Adoption is not approval of those experiments.
+Approval of the fixture experiments clears none of these.
 
-- Determine applicable YouTube child-directed classification, notices, privacy and data retention, any required approvals, and lawful durability of parent preferences versus API metadata refresh/deletion.
-- Compare the native YouTube Kids approved-content baseline against child request/ding and global clock switch; do not invent an approval-management API.
-- Establish permitted official player control **before any** unverified playback, including cast, shortcuts and outbound paths. A route requiring prohibited player, advertising, UI, DRM or service-access interference fails; no bypass is an alternative.
-- Verify existing private ntfy ACLs, encrypted transport, topic exposure, expiry and actual delivery to the parent Android phone. Do not put credentials in action URLs or use unauthenticated approval links.
-- Prove authenticated, replay-safe parent actions; measure connected OFF latency and agree fail-closed offline behavior.
+### Policy questions
 
-If a compliant player route cannot be established, stop dependent real-player work rather than quietly substitute unrestricted YouTube. A permitted fixture result does not clear the player or policy gates.
+Each needs a written answer citing the current official text before any real YouTube client is built. Primary sources and links are in [feasibility](feasibility.md).
+
+| Question | Evidence needed |
+| --- | --- |
+| Is this a child-directed client? | A recorded classification, the notice to Google if it applies, applicable privacy-law duties, no personalized ads and no YouTube write actions. |
+| How is each video's Made for Kids status handled? | A lookup of that status for every embedded video, tracking turned off for each designated video, and a rule for missing or changed status. |
+| What may be stored, and for how long? | A list of each stored YouTube field with its refresh or deletion rule, how deletion requests are met, and whether a parent's durable channel decision may keep the channel ID. |
+| Does native YouTube Kids already meet the need? | A comparison of its approved-content-only mode with child requests, parent alerts and the clock switch. It disables search and documents no approval-management API; do not invent one. |
+| May search results be filtered or withheld? | A disposition against the search-result and feature-limitation rules. |
+| Can every video be checked before it plays with the official player intact? | Proof that needs no hidden or covered controls, removed ads or links, extracted streams or bypassed protections. |
+
+### Real playback routes
+
+All of these are **untested** on real YouTube and on any physical device: launch, first selection, autoplay and next, related and recommended videos, external and deep links, playlists, Shorts, live, remote shortcuts, casting, revocation and OFF. Each needs its own permitted evidence. Pausing after playback starts is not a pass, and a route that would need prohibited interference fails.
+
+If a compliant player route cannot be established, stop dependent real-player work rather than quietly substitute unrestricted YouTube.
+
+### Notifications
+
+The message content is decided; delivery is not proven. Before relying on the existing private ntfy service, show that unauthorized publishing and reading are refused, transport is encrypted, topic names are not exposed, messages and links expire, and messages reach the parent's Android phone when it is locked, in the background, offline and reconnecting. Until then only the local stub is allowed. No credential goes in a URL, and no link or GET ever approves anything.
+
+### Timing
+
+Measure connected OFF latency and agree the lease duration and offline behavior with the parent.
 
 ## Physical target, authority, rollback and recovery
 
@@ -65,6 +160,8 @@ Reset, device-owner enrollment, root, production launcher replacement, accessibi
 
 ## Verification boundary and next action
 
-Independent comparison and public-safety review cover the earlier three-document planning baseline; accepted source/control and release-owner responsibilities are coordination outcomes, not runtime proof. The present reconciled plan still requires independent review. No application, device, audio or notification tests were run for adoption. Documentation reachability, even when checked, is not substantive policy approval or platform-behavior verification.
+The earlier comparison and public-safety review cover the three-document planning baseline; accepted source and release-owner responsibilities are coordination outcomes, not runtime proof. A first independent review of this plan did not approve its experiments because isolation, identity, transaction, pending-load and lease evidence was incomplete. This version supplies those definitions. No application, device, audio or notification test has been run.
 
-Next, have an independent reviewer assess this baseline, the proposed fixture matrix, exact experimental boundaries, stop rules and unresolved questions before any prototype mutation. Target confirmation, real playback, physical experiments and mobile release remain separate gates. A later real-feasibility/build-boundary verdict must distinguish actual permitted policy/player evidence with separately authorized device clearance from an explicit source-only restriction while device proof remains pending; physical proof is not a prerequisite for host-only work. Source-only planning or a reviewed fixture scope must not be described as deployed protection.
+**Review status:** corrected; awaiting renewed independent review.
+
+An approval covers only building the disposable fixture and running E1–E8 inside the boundary above, for the exact version reviewed. The control service and its database come first, because every other part depends on them. Target confirmation, real playback, physical experiments and mobile release remain separate gates. A later feasibility verdict must distinguish permitted policy and player evidence from an explicit source-only restriction while device proof is pending; physical proof is not a prerequisite for host-only work. A reviewed plan or a passing fixture must not be described as deployed protection.
