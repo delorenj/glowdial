@@ -26,7 +26,7 @@ The Mobile Deploy Hub owner has accepted eventual Android release integration an
 
 ## Bounded fixture experiments
 
-These are the only experiments put forward for approval. Every catalog entry, identity, credential and media clip is synthetic and labelled **FIXTURE**. All results below are planned; none has been run.
+These are the only experiments approved; see the [review status](#verification-boundary-and-next-action). Every catalog entry, identity, credential and media clip is synthetic and labelled **FIXTURE**. All results below are planned; none has been run.
 
 ### Boundary
 
@@ -122,7 +122,7 @@ They say nothing about real YouTube identity, playback, policy permission, notif
 - **Power loss.** Killing a process does not prove that data survives a power cut or failing storage.
 - **Restored databases.** Recovering from an older database backup, whose revision would be behind the TV's, is not designed yet.
 
-## Open gates for independent review
+## Gates still open
 
 Approval of the fixture experiments clears none of these.
 
@@ -169,6 +169,12 @@ Reset, device-owner enrollment, root, production launcher replacement, accessibi
 
 The earlier comparison and public-safety review cover the three-document planning baseline; accepted source and release-owner responsibilities are coordination outcomes, not runtime proof. A first independent review of this plan did not approve its experiments because isolation, identity, transaction, pending-load and lease evidence was incomplete. This version supplies those definitions. No application, device, audio or notification test has been run.
 
-**Review status:** corrected; awaiting renewed independent review.
+**Review status: approved for the fixture only, 2026-12-30.** An independent reviewer approved [version `edfd332`](https://github.com/delorenj/glowdial/blob/edfd332f5444bafc0064e5c4fa7efd384d824f39/_bmad-output/specs/spec-glowdial/adoption.md) for building the disposable fixture and running E1–E8. Later edits to this file record that decision and change no rule, boundary or required evidence.
+
+The reviewer added three notes for whoever runs E5:
+
+- In (b), a shell that cancels the held load before asking for confirmation is also correct; record which happened.
+- In (c), keep the hold within what is left of the start window, not only within its full length.
+- Where nothing should start, record "no start observed", how long it was watched and with what. If a start could not have been seen, the case is untested.
 
 An approval covers only building the disposable fixture and running E1–E8 inside the boundary above, for the exact version reviewed. The control service and its database come first, because every other part depends on them. Target confirmation, real playback, physical experiments and mobile release remain separate gates. A later feasibility verdict must distinguish permitted policy and player evidence from an explicit source-only restriction while device proof is pending; physical proof is not a prerequisite for host-only work. A reviewed plan or a passing fixture must not be described as deployed protection.
