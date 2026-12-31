@@ -123,21 +123,38 @@ class Authority:
             db.commit()
             return result
 
-    def request(self, channel):
+    def request(self, channel, key=None, expected_revision=None):
         channel = _channel(channel)
+        payload = _dump([expected_revision, 'request', channel])
         db = self.connect()
         try:
             db.execute('BEGIN IMMEDIATE')
+            if key is not None:
+                if not isinstance(key, str) or not key:
+                    raise ValueError('idempotency key required')
+                prior = db.execute('SELECT payload,result FROM actions WHERE id=?', (key,)).fetchone()
+                if prior:
+                    result = json.loads(prior[1]) if prior[0] == payload else {'applied': False}
+                    db.commit()
+                    return result
+                if self._state(db)['revision'] != expected_revision:
+                    result = {'applied': False}
+                    db.execute('INSERT INTO actions VALUES (?,?,?)', (key, payload, _dump(result)))
+                    db.commit()
+                    return result
             decision = db.execute('SELECT decision FROM decisions WHERE channel=?', (channel,)).fetchone()
             created = False
             if decision is None:
                 created = db.execute('INSERT OR IGNORE INTO pending(channel) VALUES (?)', (channel,)).rowcount == 1
+            result = {'applied': True, 'created': created}
+            if key is not None:
+                db.execute('INSERT INTO actions VALUES (?,?,?)', (key, payload, _dump(result)))
             db.commit()
         finally:
             db.close()
         if created:
             self.notifier.notify()
-        return created
+        return result if key is not None else created
 
     def mutate(self, key, expected_revision, kind, value, channel=None, hook=lambda _: None):
         if not isinstance(key, str) or not key:

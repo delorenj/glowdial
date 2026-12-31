@@ -23,14 +23,21 @@ def inventory(phase):
         with open('/proc/net/' + name, encoding='ascii') as f:
             entries = f.read().splitlines()[1:]
         print('FIXTURE', phase, name, 'socket entries', len(entries), flush=True)
-        if entries:
+        # Closed loopback HTTP connections remain in TIME_WAIT after the service exits.
+        # No active listener or connection is allowed at either boundary.
+        if name == 'tcp':
+            for entry in entries:
+                fields = entry.split()
+                if fields[3] != '06' or not all(part.startswith('0100007F:') for part in fields[1:3]):
+                    raise RuntimeError('unexpected TCP socket')
+        elif entries:
             raise RuntimeError('unexpected socket')
 
 
 def main():
     inventory('before')
     print('FIXTURE configured identities FIXTURE_A FIXTURE_B; videos FIXTURE_video FIXTURE_future FIXTURE_b; credential FIXTURE_CSRF', flush=True)
-    print('FIXTURE notifier local run-file recorder only; no server, browser, emulator, ADB, physical tooling or media', flush=True)
+    print('FIXTURE notifier local recorder only; HTTP service tests use loopback; no browser, emulator, ADB, physical tooling or media', flush=True)
     with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as d:
         path = os.path.join(d, 'new.sqlite')
         if os.path.exists(path):
@@ -42,7 +49,10 @@ def main():
             raise RuntimeError('initial database not empty and OFF')
         with sqlite3.connect('file:' + path + '?mode=ro', uri=True) as db:
             print('FIXTURE independent readback', db.execute('SELECT revision,access FROM state').fetchone(), flush=True)
-    suite = unittest.defaultTestLoader.loadTestsFromName('fixtures.test_policy')
+    suite = unittest.TestSuite([
+        unittest.defaultTestLoader.loadTestsFromName('fixtures.test_policy'),
+        unittest.defaultTestLoader.loadTestsFromName('fixtures.test_service'),
+    ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     inventory('after')
     if not result.wasSuccessful():
