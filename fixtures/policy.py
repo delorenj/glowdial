@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import secrets
 import sqlite3
 import threading
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 
 
 def _channel(value):
-    if not isinstance(value, str) or not value.startswith('FIXTURE_') or len(value) <= 8:
+    if not isinstance(value, str) or re.fullmatch(r'FIXTURE_[A-Za-z0-9_-]{1,120}', value) is None:
         raise ValueError('fixture channel required')
     return value
 

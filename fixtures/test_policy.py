@@ -73,6 +73,23 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.notify.messages, ['new request'])
         with self.assertRaises(ValueError): self.a.request('UC_real')
 
+    def test_canonical_channel_grammar_at_authority(self):
+        before = self.a.state()
+        invalid = ['FIXTURE_', 'FIXTURE_\x00', 'FIXTURE_a\n', 'FIXTURE_é',
+                   'FIXTURE_a b', 'FIXTURE_a/b', 'FIXTURE_' + 'a' * 121, 'UC_real']
+        for index, channel in enumerate(invalid):
+            with self.subTest(channel=repr(channel)):
+                with self.assertRaises(ValueError):
+                    self.a.request(channel)
+                with self.assertRaises(ValueError):
+                    self.a.mutate('invalid' + str(index), 0, 'decision', 'allow', channel)
+                self.identity.catalog['FIXTURE_invalid'] = channel
+                self.identity.results['FIXTURE_invalid'] = (channel, True, self.clock())
+                self.assertIsNone(self.identity.verify('FIXTURE_invalid'))
+                self.assertEqual(self.a.state(), before)
+        self.assertTrue(self.a.request('FIXTURE_Az09_-'))
+        self.assertTrue(self.a.mutate('valid', 0, 'decision', 'allow', 'FIXTURE_' + 'a' * 120)['applied'])
+
     def test_parent_boundary_all_actions_and_refusals(self):
         actions = [('approve','decision','allow','FIXTURE_A'), ('deny','decision','deny','FIXTURE_A'), ('on','access',True,None), ('off','access',False,None)]
         self.assertIn('whole channel', self.parent.preview())

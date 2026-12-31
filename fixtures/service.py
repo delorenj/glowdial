@@ -156,13 +156,13 @@ class Handler(BaseHTTPRequestHandler):
             form = {k: v[0] for k, v in parsed.items()}
         except (ValueError, UnicodeError):
             return self.reply(400, 'Not applied')
-        if not session or not hmac.compare_digest(session['csrf'], form.get('csrf', '')):
+        if not session or not hmac.compare_digest(session['csrf'].encode('utf-8'), form.get('csrf', '').encode('utf-8')):
             return self.reply(403, 'Not applied')
         path = urlsplit(self.path).path
         if path == '/login':
             role = form.get('role', '')
             password = form.get('password', '')
-            if role not in self.server.credentials or not hmac.compare_digest(self.server.credentials[role], password):
+            if role not in self.server.credentials or not hmac.compare_digest(self.server.credentials[role].encode('utf-8'), password.encode('utf-8')):
                 return self.reply(403, 'Not applied')
             token = secrets.token_urlsafe(32)
             self.server.sessions[token] = {'role': role, 'csrf': secrets.token_urlsafe(32)}

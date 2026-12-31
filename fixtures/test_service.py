@@ -78,6 +78,45 @@ class HTTPFixtureTest(unittest.TestCase):
     def post(self, cookie, csrf, path, **fields):
         return self.call('POST', path, {'csrf': csrf, **fields}, cookie)
 
+    def snapshot(self):
+        with sqlite3.connect('file:' + self.path + '?mode=ro', uri=True) as db:
+            return {table: db.execute('SELECT * FROM ' + table + ' ORDER BY 1').fetchall()
+                    for table in ('state', 'decisions', 'pending', 'actions', 'fixture_ack')}
+
+    def test_unicode_credentials_and_channel_validation(self):
+        parent, csrf = self.login('parent')
+        self.assertEqual(self.post(parent, csrf, '/request', revision='0', key='FIXTURE_seed', channel='FIXTURE_existing')[0], 303)
+        before = self.snapshot()
+        csrf_refusal = self.post(parent, 'é', '/access', revision='0', key='FIXTURE_badcsrf', value='on')
+        self.assertEqual((csrf_refusal[0], csrf_refusal[2]), (403, 'Not applied'))
+        self.assertEqual(self.snapshot(), before)
+
+        _, headers, body = self.call('GET', '/')
+        login_csrf = re.search('name="csrf" value="([^"]+)"', body).group(1)
+        anonymous = headers['Set-Cookie'].split(';')[0]
+        refusal = self.post(anonymous, login_csrf, '/login', role='parent', password='é')
+        self.assertEqual((refusal[0], refusal[2]), (403, 'Not applied'))
+        self.assertEqual(self.snapshot(), before)
+        accepted = self.post(anonymous, login_csrf, '/login', role='parent', password=self.credentials['parent'])
+        self.assertEqual(accepted[0], 303)
+        signed_in = accepted[1]['Set-Cookie'].split(';')[0]
+        signed_csrf = self.proc_csrf(signed_in, 'parent')
+
+        invalid = ['FIXTURE_', 'FIXTURE_\x00', 'FIXTURE_a\n', 'FIXTURE_é',
+                   'FIXTURE_a b', 'FIXTURE_a/b', 'FIXTURE_' + 'a' * 121, 'UC_real']
+        for i, channel in enumerate(invalid):
+            for path, extra in [('/request', {}), ('/decision', {'value': 'allow'})]:
+                with self.subTest(channel=repr(channel), path=path):
+                    response = self.post(signed_in, signed_csrf, path, revision='0',
+                                         key='FIXTURE_invalid_' + str(i), channel=channel, **extra)
+                    self.assertEqual((response[0], response[2]), (400, 'Not applied'))
+                    self.assertEqual(self.snapshot(), before)
+        valid = 'FIXTURE_Az09_-'
+        self.assertEqual(self.post(signed_in, signed_csrf, '/request', revision='0', key='FIXTURE_valid', channel=valid)[0], 303)
+        self.assertIn(valid, self.state(signed_in)['pending'])
+        self.assertEqual(self.post(signed_in, signed_csrf, '/decision', revision='0', key='FIXTURE_valid_decision', channel=valid, value='allow')[0], 303)
+        self.assertEqual(self.state(signed_in)['decisions'][valid], 'allow')
+
     def test_boundary_actions_ack_and_restart(self):
         parent, csrf = self.login('parent')
         other, other_csrf = self.login('other')
