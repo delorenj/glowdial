@@ -91,6 +91,7 @@ class PlayerAdapter:
 
 class Authority:
     """Independent connections serialize writes; callbacks are test-only crash points."""
+    NOTIFICATION_ATTEMPTS = 3
     def __init__(self, path, notifier=None, clock=time.monotonic):
         self.path, self.notifier, self.clock = path, notifier or NotificationAdapter(), clock
         self.epoch = secrets.token_hex(16)
@@ -104,8 +105,16 @@ class Authority:
             INSERT OR IGNORE INTO state(id,revision,access) VALUES (1,0,0);
             CREATE TABLE IF NOT EXISTS decisions (channel TEXT PRIMARY KEY CHECK(channel GLOB 'FIXTURE_*'), decision TEXT NOT NULL CHECK(decision IN ('allow','deny')), denied_revision INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS pending (channel TEXT PRIMARY KEY CHECK(channel GLOB 'FIXTURE_*'));
+            CREATE TABLE IF NOT EXISTS notification_delivery (
+                channel TEXT PRIMARY KEY REFERENCES pending(channel) ON DELETE CASCADE,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 3),
+                delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1))
+            );
             CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL);
             ''')
+            # Existing databases predate delivery receipts: do not guess whether
+            # their pending requests already emitted an alert.
+            db.execute('INSERT OR IGNORE INTO notification_delivery(channel,attempts) SELECT channel,3 FROM pending')
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
@@ -124,7 +133,7 @@ class Authority:
             db.commit()
             return result
 
-    def request(self, channel, key=None, expected_revision=None):
+    def request(self, channel, key=None, expected_revision=None, hook=lambda _: None):
         channel = _channel(channel)
         payload = _dump([expected_revision, 'request', channel])
         db = self.connect()
@@ -147,15 +156,40 @@ class Authority:
             created = False
             if decision is None:
                 created = db.execute('INSERT OR IGNORE INTO pending(channel) VALUES (?)', (channel,)).rowcount == 1
+                if created:
+                    db.execute('INSERT INTO notification_delivery(channel) VALUES (?)', (channel,))
             result = {'applied': True, 'created': created}
             if key is not None:
                 db.execute('INSERT INTO actions VALUES (?,?,?)', (key, payload, _dump(result)))
+            hook('writes_before_commit')
             db.commit()
+            hook('committed_before_delivery')
         finally:
             db.close()
         if created:
-            self.notifier.notify()
+            self.retry_notification(channel)
         return result if key is not None else created
+
+    def retry_notification(self, channel, hook=lambda _: None):
+        """One explicit attempt; reserve durably before calling the local stub."""
+        channel = _channel(channel)
+        with closing(self.connect()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            changed = db.execute('''UPDATE notification_delivery SET attempts=attempts+1
+                WHERE channel=? AND delivered=0 AND attempts<?''',
+                (channel, self.NOTIFICATION_ATTEMPTS)).rowcount
+            db.commit()
+        if not changed:
+            return False
+        hook('reserved')
+        try:
+            self.notifier.notify()
+        except Exception:
+            return False
+        hook('effect_before_receipt')
+        with closing(self.connect()) as db:
+            db.execute('UPDATE notification_delivery SET delivered=1 WHERE channel=?', (channel,))
+        return True
 
     def mutate(self, key, expected_revision, kind, value, channel=None, hook=lambda _: None):
         if not isinstance(key, str) or not key:

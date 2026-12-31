@@ -9,6 +9,28 @@ delivery, a physical TV, deployed authentication or device protection. All
 original policy, player, transport, device, notification and release gates remain
 open. No TTS, external assets or network services are used.
 
+## Bounded local notification delivery
+
+A newly created canonical fixture request and its delivery record commit together.
+The creation call attempts the local recorder once. A later caller may explicitly
+invoke `Authority.retry_notification(channel)` once per call; restart, repeated
+selection, replay and page loads do not automatically retry. There is no timer,
+background worker or retry endpoint. Each attempt is reserved in SQLite before
+calling the stub, with at most three total reservations per pending request,
+including crashes and concurrently held calls. Failure leaves the request pending;
+exhaustion leaves it pending without further attempts. An explicit parent decision
+removes the request and its delivery record. A previously reserved call can still
+finish after a decision; it can emit only the generic text and cannot decide.
+
+A crash after reservation but before the stub effect consumes an attempt without
+an alert. A crash after the effect but before its receipt can cause a duplicate
+alert on explicit retry. Concurrent retries can likewise overlap and produce
+multiple generic alerts, but total calls are bounded by three. Exactly-once effects
+are not guaranteed. Existing pending rows from the older schema migrate exhausted,
+because whether an alert was previously sent is unknowable. The stub emits exactly
+`new request`, with no link or action. Fixture recovery is not proof of real push.
+The privacy choice for real notifications remains outside this fixture.
+
 ## Isolation and tests
 
 Before running, complete the approved host-only isolation preflight in

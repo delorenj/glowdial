@@ -51,6 +51,7 @@ def main():
             print('FIXTURE independent readback', db.execute('SELECT revision,access FROM state').fetchone(), flush=True)
     suite = unittest.TestSuite([
         unittest.defaultTestLoader.loadTestsFromName('fixtures.test_policy'),
+        unittest.defaultTestLoader.loadTestsFromName('fixtures.test_delivery'),
         unittest.defaultTestLoader.loadTestsFromName('fixtures.test_service'),
     ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
