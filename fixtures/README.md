@@ -32,3 +32,10 @@ transport, persistent event delivery, real-time scheduling and remote observatio
 are outside this model. In particular the caller must drive `tick`; there is no
 background scheduler or measured device stop latency. Never treat a test result
 as a completed E4–E7 device experiment.
+
+Before creating a player and again before preparing media, the simulated shell asks
+the authority whether its permit still stands. A change that commits after that
+answer is given but before the shell acts can still be followed by that one step.
+The next check, or the start confirmation, then refuses. Holding a service
+transaction open across a remote player call would hide this gap, not remove it,
+because a real TV and service are separate machines.

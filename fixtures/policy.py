@@ -99,9 +99,9 @@ class Authority:
         self.permit_lock = threading.RLock()
         with closing(self.connect()) as db:
             db.executescript('''
-            CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL CHECK(revision>=0), access INTEGER NOT NULL CHECK(access IN (0,1)));
-            INSERT OR IGNORE INTO state VALUES (1,0,0);
-            CREATE TABLE IF NOT EXISTS decisions (channel TEXT PRIMARY KEY CHECK(channel GLOB 'FIXTURE_*'), decision TEXT NOT NULL CHECK(decision IN ('allow','deny')));
+            CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL CHECK(revision>=0), access INTEGER NOT NULL CHECK(access IN (0,1)), off_revision INTEGER NOT NULL DEFAULT 0);
+            INSERT OR IGNORE INTO state(id,revision,access) VALUES (1,0,0);
+            CREATE TABLE IF NOT EXISTS decisions (channel TEXT PRIMARY KEY CHECK(channel GLOB 'FIXTURE_*'), decision TEXT NOT NULL CHECK(decision IN ('allow','deny')), denied_revision INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS pending (channel TEXT PRIMARY KEY CHECK(channel GLOB 'FIXTURE_*'));
             CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL);
             ''')
@@ -168,12 +168,17 @@ class Authority:
             if current['revision'] != expected_revision:
                 result = {'applied': False, 'reason': 'not applied', 'state': current}
             else:
+                revision = current['revision'] + 1
                 if kind == 'decision':
-                    db.execute('INSERT INTO decisions VALUES (?,?) ON CONFLICT(channel) DO UPDATE SET decision=excluded.decision', (channel, value))
+                    db.execute('INSERT INTO decisions(channel,decision) VALUES (?,?) ON CONFLICT(channel) DO UPDATE SET decision=excluded.decision', (channel, value))
+                    if value == 'deny':
+                        db.execute('UPDATE decisions SET denied_revision=? WHERE channel=?', (revision, channel))
                     db.execute('DELETE FROM pending WHERE channel=?', (channel,))
                 else:
                     db.execute('UPDATE state SET access=? WHERE id=1', (int(value),))
-                db.execute('UPDATE state SET revision=revision+1 WHERE id=1')
+                    if not value:
+                        db.execute('UPDATE state SET off_revision=? WHERE id=1', (revision,))
+                db.execute('UPDATE state SET revision=? WHERE id=1', (revision,))
                 result = {'applied': True, 'state': self._state(db)}
             db.execute('INSERT INTO actions VALUES (?,?,?)', (key, payload, _dump(result)))
             hook('writes_before_commit')
@@ -226,30 +231,47 @@ class Authority:
         with self.permit_lock:
             self.permits.pop(token, None)
 
+    @staticmethod
+    def _permitted(db, permit):
+        """Whether committed state still allows a permit; call inside a transaction.
+
+        A later OFF or denial of this channel ends the permit for good, even if
+        since reversed. Unrelated changes do not.
+        """
+        row = db.execute("SELECT s.access, s.off_revision, d.decision, d.denied_revision FROM state s JOIN decisions d ON d.channel=? WHERE s.id=1", (permit[0],)).fetchone()
+        return bool(row and row[0] and row[2] == 'allow' and permit[1] >= max(row[1], row[3]))
+
     def renew_permit(self, token, epoch, deadline):
-        with self.permit_lock:
-            permit = self.permits.get(token)
-            now = self.clock()
-            if (not permit or permit[2] != self.epoch or epoch != self.epoch
-                    or not math.isfinite(now) or now >= permit[3] or now >= deadline):
-                self.permits.pop(token, None)
-                return False
-            self.permits[token] = (permit[0], permit[1], epoch, deadline)
-            return True
+        # Same order as confirm: a committed OFF or denial cannot be renewed past.
+        db = self.connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            with self.permit_lock:
+                permit = self.permits.get(token)
+                now = self.clock()
+                ok = bool(permit and permit[2] == self.epoch and epoch == self.epoch and math.isfinite(now)
+                          and now < permit[3] and now < deadline and self._permitted(db, permit))
+                if ok:
+                    self.permits[token] = (permit[0], permit[1], epoch, deadline)
+                else:
+                    self.permits.pop(token, None)
+            db.commit()
+            return ok
+        finally:
+            db.close()
 
     def confirm(self, token, nonce):
         # BEGIN IMMEDIATE serializes confirmation with parent writes.
         db = self.connect()
         try:
             db.execute('BEGIN IMMEDIATE')
-            state = self._state(db)
             with self.permit_lock:
                 permit = self.permits.get(token)
                 now = self.clock()
                 if permit and (permit[2] != self.epoch or not math.isfinite(now) or now >= permit[3]):
                     self.permits.pop(token, None)
                     permit = None
-                ok = bool(permit and state['access'] and state['decisions'].get(permit[0]) == 'allow' and state['revision'] == permit[1])
+                ok = bool(permit and self._permitted(db, permit))
             db.commit()
             return {'nonce': nonce, 'ok': ok}
         finally:
@@ -262,7 +284,10 @@ class ParentBoundary:
         self.authority = authority
 
     def submit(self, method, authenticated, authorized, csrf, key, revision, kind, value, channel=None):
-        if method != 'POST' or not authenticated or not authorized or csrf != 'FIXTURE_CSRF':
+        if not authenticated or not authorized:
+            # Household state is only for the parent; a refusal must not disclose it.
+            return {'applied': False, 'reason': 'not applied'}
+        if method != 'POST' or csrf != 'FIXTURE_CSRF':
             return {'applied': False, 'reason': 'not applied', 'state': self.authority.state()}
         return self.authority.mutate(key, revision, kind, value, channel)
 
@@ -385,13 +410,21 @@ class Shell:
     def _live(self):
         return bool(self.connected and self.lease_epoch == self.authority.epoch and self.permit and self.permit.live and self.deadline is not None and self.clock() + self.stop_latency < self.deadline and self.identity.verify(self.permit.video) == self.permit.channel)
 
+    def _permitted(self):
+        # Ask the service too: it may have committed a change this shell has not applied.
+        if not self._live():
+            return False
+        nonce = secrets.token_hex(16)
+        reply = self.authority.confirm(self.permit.token, nonce)
+        return bool(reply['ok'] and reply['nonce'] == nonce and self._live())
+
     def load(self):
         with self.lock:
-            if not self._live():
+            if not self._permitted():
                 self.stop('invalid load')
                 return False
             self.player.create()
-            if not self._live():
+            if not self._permitted():
                 self.stop('invalid prepare')
                 return False
             self.player.prepare()

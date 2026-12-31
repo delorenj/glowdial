@@ -17,9 +17,19 @@ class Clock:
     def advance(self, n): self.t += n
 
 
+def markers(path):
+    """Read the stored OFF and denial revisions through a separate read-only connection."""
+    read = sqlite3.connect('file:' + path + '?mode=ro', uri=True)
+    try:
+        return (read.execute('SELECT off_revision FROM state WHERE id=1').fetchone()[0],
+                dict(read.execute('SELECT channel, denied_revision FROM decisions')))
+    finally: read.close()
+
+
 class FixtureTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ['TMPDIR'])
+        self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, 'fixture.sqlite')
         self.clock = Clock()
         self.notification_path = os.path.join(self.tmp.name, 'FIXTURE-notifications.txt')
@@ -32,8 +42,6 @@ class FixtureTest(unittest.TestCase):
         self.player = PlayerAdapter(self.clock)
         self.shell = Shell(self.a, self.identity, self.player, self.clock, stop_latency=.25)
         self.shell.apply(self.a.state())
-
-    def tearDown(self): self.tmp.cleanup()
 
     def change(self, key, kind, value, channel=None):
         return self.a.mutate(key, self.a.state()['revision'], kind, value, channel)
@@ -81,6 +89,7 @@ class FixtureTest(unittest.TestCase):
                     ('wrong','POST',True,True,'FIXTURE_WRONG')]:
                     result = self.parent.submit(method,auth,rights,csrf,label+suffix,revision,kind,value,channel)
                     self.assertFalse(result['applied'])
+                    self.assertEqual('state' in result, auth and rights)
                     self.assertEqual(self.a.state(),before)
                 first = self.parent.submit('POST',True,True,'FIXTURE_CSRF',label,revision,kind,value,channel)
                 self.assertTrue(first['applied'])
@@ -179,6 +188,78 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.a.state()['revision'], 1)
         self.assertEqual(self.a.mutate('same', 0, 'access', False)['reason'], 'key conflict')
         self.assertTrue(self.a.state()['access'])
+
+    def test_unrelated_change_keeps_permit(self):
+        for applied in (True, False):
+            for value in ('allow', 'deny'):
+                with self.subTest(applied=applied, value=value):
+                    self.setUp()
+                    self.ready()
+                    self.assertTrue(self.shell.select('FIXTURE_video'))
+                    self.assertTrue(self.shell.load())
+                    other = self.change('other', 'decision', value, 'FIXTURE_B')
+                    if applied:
+                        self.assertTrue(self.shell.apply(other['state']))
+                    self.assertTrue(self.shell.start())
+                    self.assertTrue(self.player.video and self.player.audio)
+
+    def test_reversed_off_or_denial_still_ends_permit(self):
+        for undo in ([('access', False, None), ('access', True, None)],
+                     [('decision', 'deny', 'FIXTURE_A'), ('decision', 'allow', 'FIXTURE_A')]):
+            for trailing, separate in [(False, False), (True, False), (False, True), (True, True)]:
+                with self.subTest(undo=undo[0][0], trailing=trailing, separate=separate):
+                    self.setUp()
+                    self.ready()
+                    self.assertTrue(self.shell.select('FIXTURE_video'))
+                    self.assertTrue(self.shell.load())
+                    token = self.shell.permit.token
+                    self.assertTrue(self.a.confirm(token, 'FIXTURE_control')['ok'])
+                    # A second authority on the same file knows nothing of this permit.
+                    writer = Authority(self.path, clock=self.clock) if separate else self.a
+                    changes = undo + ([('decision', 'allow', 'FIXTURE_B')] if trailing else [])
+                    for number, (kind, value, channel) in enumerate(changes):
+                        self.assertTrue(writer.mutate(str(number), writer.state()['revision'], kind, value, channel)['applied'])
+                    # The shell has not heard of the change; only the service can refuse.
+                    self.assertFalse(self.a.confirm(token, 'FIXTURE_late')['ok'])
+                    self.assertFalse(self.shell.start())
+                    self.assertFalse(self.player.video or self.player.audio)
+
+    def test_renewal_refused_after_undelivered_off_or_denial(self):
+        for kind, value, channel in [('access', False, None), ('decision', 'deny', 'FIXTURE_A'),
+                                     ('decision', 'allow', 'FIXTURE_B')]:
+            with self.subTest(kind=kind, value=value, channel=channel):
+                self.setUp()
+                self.ready(); self.play()
+                # A genuine lease issued before the change arrives after it commits.
+                reply = self.a.lease(self.shell.lease_request(), 10)
+                self.assertTrue(self.change('change', kind, value, channel)['applied'])
+                self.assertTrue(self.shell.accept_lease(*reply))
+                unrelated = channel == 'FIXTURE_B'
+                self.assertEqual(self.shell.permit.live, unrelated)
+                self.assertEqual(self.player.video, unrelated)
+                self.assertEqual(self.player.audio, unrelated)
+
+    def test_undelivered_off_or_denial_prevents_load(self):
+        for kind, value, channel in [('access', False, None), ('decision', 'deny', 'FIXTURE_A'),
+                                     ('decision', 'allow', 'FIXTURE_B')]:
+            for point in ('create', 'prepare'):
+                with self.subTest(kind=kind, value=value, channel=channel, before=point):
+                    self.setUp()
+                    self.ready()
+                    self.assertTrue(self.shell.select('FIXTURE_video'))
+                    self.player.events.clear()
+                    commit = lambda: self.assertTrue(self.change('change', kind, value, channel)['applied'])
+                    if point == 'create':
+                        commit()
+                    else:
+                        create = self.player.create
+                        self.player.create = lambda: (create(), commit())
+                    unrelated = channel == 'FIXTURE_B'
+                    self.assertEqual(self.shell.load(), unrelated)
+                    loads = [e[0] for e in self.player.events if e[0] in ('create', 'prepare')]
+                    self.assertEqual(loads, ['create', 'prepare'] if unrelated else
+                                     ['create'] if point == 'prepare' else [])
+                    self.assertEqual(self.shell.permit.live, unrelated)
 
     def test_off_cannot_overlap_final_start(self):
         self.ready()
@@ -388,10 +469,14 @@ class FixtureTest(unittest.TestCase):
             db.execute("CREATE TRIGGER fail_action BEFORE INSERT ON actions BEGIN SELECT RAISE(ABORT, 'FIXTURE rollback'); END")
         with self.assertRaises(sqlite3.IntegrityError): self.change('bad','access',True)
         self.assertEqual(self.a.state()['revision'],0); self.assertFalse(self.a.state()['access'])
+        with self.assertRaises(sqlite3.IntegrityError): self.change('off','access',False)
+        with self.assertRaises(sqlite3.IntegrityError): self.change('deny','decision','deny','FIXTURE_A')
+        self.assertEqual(self.a.state()['revision'],0)
+        self.assertEqual(markers(self.path),(0,{}))
 
     def test_process_kill_boundaries_and_readonly_restart(self):
-        code = '''import os,sys,signal\nfrom fixtures.policy import Authority\na=Authority(sys.argv[1])\ndef hook(point):\n if point == sys.argv[2]: os.kill(os.getpid(),signal.SIGKILL)\na.mutate(sys.argv[3], int(sys.argv[4]), sys.argv[5], {"allow":"allow","on":True,"off":False}[sys.argv[6]], "FIXTURE_A" if sys.argv[5]=="decision" else None, hook)\n'''
-        for kind, value in [('decision','allow'), ('access','on'), ('access','off')]:
+        code = '''import os,sys,signal\nfrom fixtures.policy import Authority\na=Authority(sys.argv[1])\ndef hook(point):\n if point == sys.argv[2]: os.kill(os.getpid(),signal.SIGKILL)\na.mutate(sys.argv[3], int(sys.argv[4]), sys.argv[5], {"allow":"allow","deny":"deny","on":True,"off":False}[sys.argv[6]], "FIXTURE_A" if sys.argv[5]=="decision" else None, hook)\n'''
+        for kind, value in [('decision','allow'), ('decision','deny'), ('access','on'), ('access','off')]:
             for point in ['before_transaction','writes_before_commit','committed_before_publish','published_before_response']:
                 with self.subTest(kind=kind,value=value,point=point):
                     path=os.path.join(self.tmp.name, kind+'-'+value+'-'+point+'.sqlite')
@@ -402,9 +487,13 @@ class FixtureTest(unittest.TestCase):
                     initial=a.state(); expected=initial['revision']
                     target = {'revision': expected+1, 'access': initial['access'], 'decisions': dict(initial['decisions']), 'pending': list(initial['pending'])}
                     if kind == 'decision':
-                        target['decisions']['FIXTURE_A'] = 'allow'
+                        target['decisions']['FIXTURE_A'] = value
                         target['pending'].remove('FIXTURE_A')
                     else: target['access'] = value == 'on'
+                    before_markers = markers(path)
+                    self.assertEqual(before_markers, (0, {}))
+                    target_markers = (expected+1 if value == 'off' else 0,
+                                      {'FIXTURE_A': expected+1 if value == 'deny' else 0} if kind == 'decision' else {})
                     result=subprocess.run([sys.executable,'-c',code,path,point,'interrupted',str(expected),kind,value],capture_output=True,text=True,env={'PYTHONPATH':os.getcwd(),'TMPDIR':os.environ['TMPDIR'],'PATH':os.environ.get('PATH','')})
                     self.assertEqual(result.returncode,-9,result.stderr)
                     def readonly():
@@ -417,6 +506,7 @@ class FixtureTest(unittest.TestCase):
                     committed=point in ('committed_before_publish','published_before_response')
                     expected_readback = target if committed else initial
                     self.assertEqual(readonly(),expected_readback)
+                    self.assertEqual(markers(path),target_markers if committed else before_markers)
                     restarted=Authority(path, clock=self.clock)
                     self.assertEqual(restarted.state(),expected_readback)
                     player = PlayerAdapter(self.clock)
@@ -425,10 +515,11 @@ class FixtureTest(unittest.TestCase):
                     self.assertEqual(shell.state,expected_readback)
                     self.assertEqual(shell.events[-1][1], expected_readback['revision'])
                     self.assertFalse(player.video or player.audio)
-                    v={'allow':'allow','on':True,'off':False}[value]
+                    v={'allow':'allow','deny':'deny','on':True,'off':False}[value]
                     retry=restarted.mutate('interrupted',expected,kind,v,'FIXTURE_A' if kind=='decision' else None)
                     self.assertTrue(retry['applied'])
                     self.assertEqual(readonly(),target)
+                    self.assertEqual(markers(path),target_markers)
                     self.assertEqual(restarted.state(),target)
                     self.assertTrue(shell.apply(restarted.state()))
                     self.assertFalse(player.video or player.audio)
